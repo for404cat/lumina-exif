@@ -18,6 +18,11 @@ fn main() -> eframe::Result<()> {
             "--dark" => launch.theme_override = Some(ThemeMode::Dark),
             "--en" => launch.lang_override = Some(Language::En),
             "--zh" => launch.lang_override = Some(Language::ZhCn),
+            "--settings" => launch.open_settings = true,
+            _ if arg.starts_with("--settings=") => {
+                launch.open_settings = true;
+                launch.settings_tab = Some(arg["--settings=".len()..].to_string());
+            }
             "--lang" => {
                 if let Some(code) = args.next()
                     && let Some(lang) = Language::from_arg(&code)

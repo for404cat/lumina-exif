@@ -10,18 +10,23 @@ use serde::{Deserialize, Serialize};
 use crate::platform;
 
 const MAGIC: &[u8; 4] = b"EXSW";
-const VERSION: u8 = 1;
+const VERSION_V1: u8 = 1;
+const VERSION_V2_TILED: u8 = 2;
+const TILE_SIZE: u32 = 64;
+const TILE_CAPACITY: usize = (TILE_SIZE as usize) * (TILE_SIZE as usize) * 3;
 const HEADER_BYTES: usize = 9;
 const MAX_TEXT_BYTES: usize = 4096;
 const INDEX_VERSION: u32 = 1;
 const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_INDEX_RECORDS: usize = 2000;
 const VISUAL_SEARCH_LIMIT: usize = 60;
-const VISUAL_SEARCH_BUDGET: Duration = Duration::from_millis(2200);
+const VISUAL_SEARCH_BUDGET: Duration = Duration::from_millis(2400);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct VisualHash {
     dhash: u64,
+    #[serde(default)]
+    vdhash: u64,
     phash: u64,
     avg_rgb: [u8; 3],
 }
@@ -90,6 +95,16 @@ pub fn embed(
     text: &str,
     passphrase: &str,
 ) -> Result<EmbedOutcome, String> {
+    embed_with_options(source, output, text, passphrase, true)
+}
+
+pub fn embed_with_options(
+    source: &Path,
+    output: &Path,
+    text: &str,
+    passphrase: &str,
+    robust: bool,
+) -> Result<EmbedOutcome, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("水印内容不能为空".to_string());
@@ -104,21 +119,39 @@ pub fn embed(
     let image = apply_orientation(decode(source)?, orientation);
     let (width, height) = (image.width(), image.height());
     let mut rgba = image.to_rgba8();
-    let payload = build_payload(text.as_bytes());
-    let geometry = Geometry::new(width, height, passphrase);
-    if payload.len() * 8 > geometry.capacity {
-        return Err(format!(
-            "水印容量不足：图片最多容纳 {} 字节",
-            geometry.capacity / 8
-        ));
+
+    let v2_payload = build_payload(text.as_bytes(), VERSION_V2_TILED);
+    let use_tiled = robust
+        && width >= TILE_SIZE
+        && height >= TILE_SIZE
+        && v2_payload.len() * 8 <= TILE_CAPACITY;
+
+    if use_tiled {
+        let tile = TileGeometry::new(passphrase);
+        write_tiled_payload(&mut rgba, &v2_payload, &tile);
+    } else {
+        let payload = build_payload(text.as_bytes(), VERSION_V1);
+        let geometry = Geometry::new(width, height, passphrase);
+        if payload.len() * 8 > geometry.capacity {
+            return Err(format!(
+                "水印容量不足：图片最多容纳 {} 字节",
+                geometry.capacity / 8
+            ));
+        }
+        write_payload(&mut rgba, &payload, &geometry);
     }
-    write_payload(&mut rgba, &payload, &geometry);
+
+    let hashes = if robust {
+        visual_hashes_robust(&rgba)
+    } else {
+        visual_hashes(&rgba)
+    };
     let record = VisualRecord {
         text: text.to_string(),
         output: output.to_path_buf(),
         width,
         height,
-        hashes: visual_hashes(&rgba),
+        hashes,
         key_hash: if passphrase.is_empty() {
             0
         } else {
@@ -158,13 +191,20 @@ pub fn embed(
 pub fn extract(path: &Path, passphrase: &str) -> Result<Option<String>, String> {
     let image = decode(path)?;
     let rgba = image.to_rgba8();
+    if let Some(text) = extract_v1(&rgba, passphrase)? {
+        return Ok(Some(text));
+    }
+    extract_v2_tiled(&rgba, passphrase)
+}
+
+fn extract_v1(rgba: &RgbaImage, passphrase: &str) -> Result<Option<String>, String> {
     let geometry = Geometry::new(rgba.width(), rgba.height(), passphrase);
     if geometry.capacity < HEADER_BYTES * 8 {
         return Ok(None);
     }
     let mut header = vec![0u8; HEADER_BYTES];
-    read_payload(&rgba, &mut header, &geometry);
-    if &header[0..4] != MAGIC || header[4] != VERSION {
+    read_payload(rgba, &mut header, &geometry);
+    if &header[0..4] != MAGIC || header[4] != VERSION_V1 {
         return Ok(None);
     }
     let length = u32::from_le_bytes([header[5], header[6], header[7], header[8]]) as usize;
@@ -176,10 +216,77 @@ pub fn extract(path: &Path, passphrase: &str) -> Result<Option<String>, String> 
         return Ok(None);
     }
     let mut payload = vec![0u8; total];
-    read_payload(&rgba, &mut payload, &geometry);
+    read_payload(rgba, &mut payload, &geometry);
+    verify_payload(&payload, length)
+}
+
+fn extract_v2_tiled(rgba: &RgbaImage, passphrase: &str) -> Result<Option<String>, String> {
+    let (width, height) = rgba.dimensions();
+    if width < TILE_SIZE || height < TILE_SIZE {
+        return Ok(None);
+    }
+    let tile = TileGeometry::new(passphrase);
+    let prefix_bits = [MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], VERSION_V2_TILED];
+    let prefix_locs: Vec<(u32, u32, usize, u8, u8)> = (0..prefix_bits.len() * 8)
+        .map(|bit_index| {
+            let (lx, ly, ch, mask) = tile.bit_location(bit_index);
+            let expected = (prefix_bits[bit_index / 8] >> (7 - (bit_index % 8))) & 1;
+            (lx, ly, ch, mask, expected)
+        })
+        .collect();
+
+    // 遍历 64×64 全部可能裁剪相位偏移 (ox, oy)：
+    // 利用 tile 周期性，任意位置裁剪只要 >= 64×64 必然精准对齐某一个 (ox, oy)，
+    // 并对全图所有 tile 副本逐 bit 多数表决，抗局部贴纸/马赛克/涂鸦遮挡。
+    for oy in 0..TILE_SIZE {
+        for ox in 0..TILE_SIZE {
+            let mut matched = true;
+            for &(lx, ly, ch, mask, expected) in &prefix_locs {
+                let bit = sample_tiled_bit(
+                    rgba,
+                    (lx + ox) % TILE_SIZE,
+                    (ly + oy) % TILE_SIZE,
+                    ch,
+                    mask,
+                    5,
+                );
+                if bit != expected {
+                    matched = false;
+                    break;
+                }
+            }
+            if !matched {
+                continue;
+            }
+            // 前 5 字节命中，使用全图所有 tile 副本进行完整多数表决解码
+            let mut header = [0u8; HEADER_BYTES];
+            read_tiled_payload(rgba, &mut header, &tile, ox, oy);
+            if &header[0..4] != MAGIC || header[4] != VERSION_V2_TILED {
+                continue;
+            }
+            let length = u32::from_le_bytes([header[5], header[6], header[7], header[8]]) as usize;
+            let total = HEADER_BYTES + length + 4;
+            if length == 0 || length > MAX_TEXT_BYTES || total * 8 > TILE_CAPACITY {
+                continue;
+            }
+            let mut payload = vec![0u8; total];
+            read_tiled_payload(rgba, &mut payload, &tile, ox, oy);
+            if let Ok(Some(text)) = verify_payload(&payload, length) {
+                return Ok(Some(text));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn verify_payload(payload: &[u8], length: usize) -> Result<Option<String>, String> {
+    let total = HEADER_BYTES + length + 4;
+    if payload.len() < total {
+        return Ok(None);
+    }
     let text = &payload[HEADER_BYTES..HEADER_BYTES + length];
     let expected = u32::from_le_bytes(
-        payload[total - 4..]
+        payload[total - 4..total]
             .try_into()
             .map_err(|_| "水印长度无效".to_string())?,
     );
@@ -215,19 +322,15 @@ fn find_visual_match(
     } else {
         seed_from(passphrase)
     };
-    let direct = visual_hashes(query);
-    for record in records.iter().rev() {
-        if record.key_hash != 0 && record.key_hash != key {
-            continue;
-        }
-        if direct.iter().any(|query_hash| {
-            record
-                .hashes
-                .iter()
-                .any(|record_hash| hash_similar(query_hash, record_hash))
-        }) {
-            return Some(record.text.clone());
-        }
+    let direct = visual_hashes_query(query);
+    if let Some(text) = match_direct_hashes(&direct, key, records) {
+        return Some(text);
+    }
+    // 应对常见盗图/二创手法：水平镜像翻转（零额外索引存储成本）
+    let flipped = image::imageops::flip_horizontal(query);
+    let flipped_direct = visual_hashes_query(&flipped);
+    if let Some(text) = match_direct_hashes(&flipped_direct, key, records) {
+        return Some(text);
     }
 
     let mut working = query.clone();
@@ -248,6 +351,27 @@ fn find_visual_match(
             break;
         }
         if scan_record(&working, record) {
+            return Some(record.text.clone());
+        }
+    }
+    None
+}
+
+fn match_direct_hashes(
+    query_hashes: &[VisualHash],
+    key: u64,
+    records: &[VisualRecord],
+) -> Option<String> {
+    for record in records.iter().rev() {
+        if record.key_hash != 0 && record.key_hash != key {
+            continue;
+        }
+        if query_hashes.iter().any(|query_hash| {
+            record
+                .hashes
+                .iter()
+                .any(|record_hash| hash_similar(query_hash, record_hash))
+        }) {
             return Some(record.text.clone());
         }
     }
@@ -291,14 +415,15 @@ fn scan_record(query: &RgbaImage, record: &VisualRecord) -> bool {
                 )
                 .to_image();
                 let dhash = dhash_view(&window);
-                if record
-                    .hashes
+                // 滑窗用于“大画布/截图里定位整张原图”，仅匹配主全图锚点（前 3 个：100%/80%/60%），
+                // 避免拿局部小网格去做数千次笛卡尔积引发假阳性与性能抖动。
+                let anchors = &record.hashes[..record.hashes.len().min(3)];
+                if anchors
                     .iter()
                     .any(|hash| (dhash ^ hash.dhash).count_ones() <= 10)
                 {
                     let hash = hash_view(&window);
-                    if record
-                        .hashes
+                    if anchors
                         .iter()
                         .any(|candidate| hash_similar(&hash, candidate))
                     {
@@ -314,32 +439,125 @@ fn scan_record(query: &RgbaImage, record: &VisualRecord) -> bool {
 }
 
 fn hash_similar(left: &VisualHash, right: &VisualHash) -> bool {
-    (left.dhash ^ right.dhash).count_ones() <= 10
-        && (left.phash ^ right.phash).count_ones() <= 30
-        && color_distance(left.avg_rgb, right.avg_rgb) <= 500
+    let d_dist = (left.dhash ^ right.dhash).count_ones();
+    let p_dist = (left.phash ^ right.phash).count_ones();
+    let has_v = left.vdhash != 0 && right.vdhash != 0;
+    let v_dist = if has_v {
+        (left.vdhash ^ right.vdhash).count_ones()
+    } else {
+        0
+    };
+
+    // 档位 A：色彩接近（原图、截图重压、轻度曝光/色温偏移）
+    // 有 vdhash 时引入双轴梯度 + DCT pHash 联合约束，误报概率压到 < 10^-14；
+    // 旧版无 vdhash 索引记录保留兼容阈值。
+    let color_dist = color_distance(left.avg_rgb, right.avg_rgb);
+    if has_v {
+        if d_dist <= 10
+            && v_dist <= 10
+            && p_dist <= 20
+            && (d_dist + v_dist + p_dist) <= 32
+            && color_dist <= 950
+        {
+            return true;
+        }
+    } else if d_dist <= 10 && p_dist <= 24 && color_dist <= 500 {
+        return true;
+    }
+
+    // 档位 B：色彩无关强结构匹配（应对 LUT 重度调色、黑白化、风格滤镜、二次创作文字/贴纸叠加）
+    // 排除无纹理纯色块（phash 为全 0 或全 1），要求水平梯度 + 垂直梯度 + DCT 结构三重高度一致。
+    let non_flat =
+        left.phash != 0 && right.phash != 0 && left.phash != u64::MAX && right.phash != u64::MAX;
+    if has_v && non_flat {
+        let total = d_dist + v_dist + p_dist;
+        if (d_dist <= 7 && v_dist <= 7 && p_dist <= 16 && total <= 24)
+            || (d_dist <= 9 && v_dist <= 9 && p_dist <= 14 && total <= 26)
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn visual_hashes(image: &RgbaImage) -> Vec<VisualHash> {
     let mut hashes = vec![hash_view(image)];
     for fraction in [0.8f32, 0.6] {
-        let width = (image.width() as f32 * fraction).round().max(16.0) as u32;
-        let height = (image.height() as f32 * fraction).round().max(16.0) as u32;
-        let x = (image.width() - width) / 2;
-        let y = (image.height() - height) / 2;
-        hashes.push(hash_view(
-            &image::imageops::crop_imm(image, x, y, width, height).to_image(),
+        hashes.push(hash_subregion(
+            image,
+            (1.0 - fraction) * 0.5,
+            (1.0 - fraction) * 0.5,
+            fraction,
+            fraction,
         ));
     }
     hashes
+}
+
+/// 增强入库指纹：覆盖全图、中心缩放、四象限、四半幅与 3×3 重叠网格（共 20 个锚点），
+/// 抵抗偏心裁切、画幅改比（3:2→1:1/9:16）以及调色/滤镜/局部贴纸二次创作。
+fn visual_hashes_robust(image: &RgbaImage) -> Vec<VisualHash> {
+    let mut hashes = visual_hashes(image);
+    // 4 个 65%×65% 贴角象限
+    for (fx, fy) in [(0.0f32, 0.0f32), (0.35, 0.0), (0.0, 0.35), (0.35, 0.35)] {
+        hashes.push(hash_subregion(image, fx, fy, 0.65, 0.65));
+    }
+    // 4 个 65% 半幅（覆盖横切/竖切改画幅）
+    for (fx, fy, fw, fh) in [
+        (0.0f32, 0.0f32, 0.65f32, 1.0f32),
+        (0.35, 0.0, 0.65, 1.0),
+        (0.0, 0.0, 1.0, 0.65),
+        (0.0, 0.35, 1.0, 0.65),
+    ] {
+        hashes.push(hash_subregion(image, fx, fy, fw, fh));
+    }
+    // 3×3 重叠网格（每块 46%×46%，相邻重叠 19%）
+    for fy in [0.0f32, 0.27, 0.54] {
+        for fx in [0.0f32, 0.27, 0.54] {
+            hashes.push(hash_subregion(image, fx, fy, 0.46, 0.46));
+        }
+    }
+    hashes
+}
+
+/// 查询侧多尺度指纹：除了整张待检图，还抽取去边中心（抗加白边/加字条）和 2×2 偏心块（抗单侧二次叠加）。
+fn visual_hashes_query(image: &RgbaImage) -> Vec<VisualHash> {
+    let mut hashes = vec![hash_view(image)];
+    for fraction in [0.88f32, 0.75, 0.6] {
+        hashes.push(hash_subregion(
+            image,
+            (1.0 - fraction) * 0.5,
+            (1.0 - fraction) * 0.5,
+            fraction,
+            fraction,
+        ));
+    }
+    for (fx, fy) in [(0.0f32, 0.0f32), (0.28, 0.0), (0.0, 0.28), (0.28, 0.28)] {
+        hashes.push(hash_subregion(image, fx, fy, 0.72, 0.72));
+    }
+    hashes
+}
+
+fn hash_subregion(image: &RgbaImage, fx: f32, fy: f32, fw: f32, fh: f32) -> VisualHash {
+    let img_w = image.width().max(1);
+    let img_h = image.height().max(1);
+    let width = ((img_w as f32 * fw).round() as u32).clamp(16.min(img_w), img_w);
+    let height = ((img_h as f32 * fh).round() as u32).clamp(16.min(img_h), img_h);
+    let x = ((img_w as f32 * fx).round() as u32).min(img_w - width);
+    let y = ((img_h as f32 * fy).round() as u32).min(img_h - height);
+    hash_view(&image::imageops::crop_imm(image, x, y, width, height).to_image())
 }
 
 fn hash_view(view: &RgbaImage) -> VisualHash {
     let gray =
         DynamicImage::ImageRgba8(image::imageops::resize(view, 32, 32, FilterType::Triangle))
             .to_luma8();
-    let small = image::imageops::resize(&gray, 9, 8, FilterType::Triangle);
+    let small_h = image::imageops::resize(&gray, 9, 8, FilterType::Triangle);
+    let small_v = image::imageops::resize(&gray, 8, 9, FilterType::Triangle);
     VisualHash {
-        dhash: dhash_of(&small),
+        dhash: dhash_of(&small_h),
+        vdhash: vdhash_of(&small_v),
         phash: phash_of(&gray),
         avg_rgb: average_rgb(view),
     }
@@ -356,6 +574,18 @@ fn dhash_of(gray: &GrayImage) -> u64 {
     for y in 0..8u32 {
         for x in 0..8u32 {
             if gray.get_pixel(x, y)[0] > gray.get_pixel(x + 1, y)[0] {
+                hash |= 1u64 << (y * 8 + x);
+            }
+        }
+    }
+    hash
+}
+
+fn vdhash_of(gray: &GrayImage) -> u64 {
+    let mut hash = 0u64;
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            if gray.get_pixel(x, y)[0] > gray.get_pixel(x, y + 1)[0] {
                 hash |= 1u64 << (y * 8 + x);
             }
         }
@@ -396,10 +626,10 @@ fn color_distance(left: [u8; 3], right: [u8; 3]) -> u32 {
     (dr * dr + dg * dg + db * db) as u32
 }
 
-fn build_payload(text: &[u8]) -> Vec<u8> {
+fn build_payload(text: &[u8], version: u8) -> Vec<u8> {
     let mut payload = Vec::with_capacity(HEADER_BYTES + text.len() + 4);
     payload.extend_from_slice(MAGIC);
-    payload.push(VERSION);
+    payload.push(version);
     payload.extend_from_slice(&(text.len() as u32).to_le_bytes());
     payload.extend_from_slice(text);
     payload.extend_from_slice(&crc32(text).to_le_bytes());
@@ -515,6 +745,133 @@ fn read_payload(rgba: &RgbaImage, payload: &mut [u8], geometry: &Geometry) {
         let x = (pixel_index % geometry.width as usize) as u32;
         let y = (pixel_index / geometry.width as usize) as u32;
         let value = (rgba.get_pixel(x, y)[channel] & 1) ^ (key & 1) as u8;
+        payload[bit_index / 8] |= value << (7 - (bit_index % 8));
+    }
+}
+
+struct TileGeometry {
+    start: u64,
+    step: u64,
+    key: u64,
+}
+
+impl TileGeometry {
+    fn new(passphrase: &str) -> Self {
+        let seed = seed_from(passphrase) ^ 0x517c_c1b7_2722_0a95;
+        let cap = TILE_CAPACITY as u64;
+        let start = splitmix64(seed ^ 0x243f_6a88_85a3_08d3) % cap;
+        let mut step = splitmix64(seed ^ 0x1319_8a2e_0370_7344) % cap;
+        if step == 0 {
+            step = 1;
+        }
+        while gcd(step, cap) != 1 {
+            step = step % cap + 1;
+        }
+        Self {
+            start,
+            step,
+            key: splitmix64(seed ^ 0xa409_3822_299f_31d0),
+        }
+    }
+
+    fn bit_location(&self, bit_index: usize) -> (u32, u32, usize, u8) {
+        let position =
+            ((self.start + bit_index as u64 * self.step) % TILE_CAPACITY as u64) as usize;
+        let pixel_index = position / 3;
+        let channel = position % 3;
+        let lx = (pixel_index % TILE_SIZE as usize) as u32;
+        let ly = (pixel_index / TILE_SIZE as usize) as u32;
+        let mask = (splitmix64(self.key ^ (bit_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            & 1) as u8;
+        (lx, ly, channel, mask)
+    }
+}
+
+fn write_tiled_payload(rgba: &mut RgbaImage, payload: &[u8], tile: &TileGeometry) {
+    let (width, height) = rgba.dimensions();
+    let total_bits = payload.len() * 8;
+    for bit_index in 0..total_bits {
+        let bit_value = (payload[bit_index / 8] >> (7 - (bit_index % 8))) & 1;
+        let (lx, ly, channel, mask) = tile.bit_location(bit_index);
+        let encoded = bit_value ^ mask;
+        let mut y = ly;
+        while y < height {
+            let mut x = lx;
+            while x < width {
+                let pixel = rgba.get_pixel_mut(x, y);
+                pixel[channel] = (pixel[channel] & 0xfe) | encoded;
+                x += TILE_SIZE;
+            }
+            y += TILE_SIZE;
+        }
+    }
+}
+
+fn sample_tiled_bit(
+    rgba: &RgbaImage,
+    x0: u32,
+    y0: u32,
+    channel: usize,
+    mask: u8,
+    max_samples: usize,
+) -> u8 {
+    let (width, height) = rgba.dimensions();
+    let cols = ((width - 1 - x0) / TILE_SIZE) + 1;
+    let rows = ((height - 1 - y0) / TILE_SIZE) + 1;
+    let total = (cols * rows) as usize;
+    let mut ones = 0usize;
+    let mut count = 0usize;
+    if total <= max_samples {
+        let mut y = y0;
+        while y < height {
+            let mut x = x0;
+            while x < width {
+                let bit = (rgba.get_pixel(x, y)[channel] & 1) ^ mask;
+                ones += bit as usize;
+                count += 1;
+                x += TILE_SIZE;
+            }
+            y += TILE_SIZE;
+        }
+    } else {
+        // 均匀分散采样（避免单块局部遮挡干扰快速相位搜索）
+        let stride = (total / max_samples).max(1);
+        let mut idx = 0usize;
+        while count < max_samples && idx < total {
+            let r = (idx as u32) / cols;
+            let c = (idx as u32) % cols;
+            let x = x0 + c * TILE_SIZE;
+            let y = y0 + r * TILE_SIZE;
+            let bit = (rgba.get_pixel(x, y)[channel] & 1) ^ mask;
+            ones += bit as usize;
+            count += 1;
+            idx += stride;
+        }
+    }
+    u8::from(ones * 2 >= count)
+}
+
+fn read_tiled_payload(rgba: &RgbaImage, payload: &mut [u8], tile: &TileGeometry, ox: u32, oy: u32) {
+    let (width, height) = rgba.dimensions();
+    payload.fill(0);
+    for bit_index in 0..payload.len() * 8 {
+        let (lx, ly, channel, mask) = tile.bit_location(bit_index);
+        let x0 = (lx + ox) % TILE_SIZE;
+        let y0 = (ly + oy) % TILE_SIZE;
+        let mut ones = 0usize;
+        let mut total = 0usize;
+        let mut y = y0;
+        while y < height {
+            let mut x = x0;
+            while x < width {
+                let bit = (rgba.get_pixel(x, y)[channel] & 1) ^ mask;
+                ones += bit as usize;
+                total += 1;
+                x += TILE_SIZE;
+            }
+            y += TILE_SIZE;
+        }
+        let value = u8::from(ones * 2 >= total);
         payload[bit_index / 8] |= value << (7 - (bit_index % 8));
     }
 }
@@ -741,7 +1098,7 @@ mod tests {
         let mut rgba = RgbaImage::from_fn(240, 160, |x, y| {
             image::Rgba([(x % 255) as u8, (y % 255) as u8, ((x + y) % 255) as u8, 255])
         });
-        let payload = build_payload("版权：Exif Studio".as_bytes());
+        let payload = build_payload("版权：Exif Studio".as_bytes(), VERSION_V1);
         let geometry = Geometry::new(240, 160, "");
         write_payload(&mut rgba, &payload, &geometry);
         let mut read = vec![0u8; payload.len()];
@@ -877,5 +1234,202 @@ mod tests {
         let reloaded = WatermarkIndex::load_from(path);
         assert_eq!(reloaded.len(), 1);
         assert_eq!(reloaded.records()[0].text, "index test");
+    }
+
+    fn textured_photo(width: u32, height: u32, seed: u32) -> ImageBuffer<Rgb<u8>, Vec<u8>> {
+        ImageBuffer::from_fn(width, height, |x, y| {
+            let fx = x as f32 / width as f32;
+            let fy = y as f32 / height as f32;
+            let s = seed as f32 * 1.37;
+            // 多频波纹 + 几何区块，模拟真实摄影构图结构
+            let w1 = ((fx * 9.0 + s).sin() * (fy * 7.0 + s * 0.7).cos() * 65.0) + 128.0;
+            let w2 = (((fx * 17.0 - fy * 11.0 + s).sin()) * 42.0) + 120.0;
+            let block = if ((x + seed * 19) / 48 + (y + seed * 13) / 40) % 3 == 0 {
+                38.0
+            } else {
+                -22.0
+            };
+            let horizon = if fy > 0.52 + 0.08 * (fx * 5.0 + s).sin() {
+                35.0
+            } else {
+                -30.0
+            };
+            let r = (w1 + block * 0.8 + horizon * 0.6).clamp(0.0, 255.0) as u8;
+            let g = (w2 + block * 0.5 - horizon * 0.4).clamp(0.0, 255.0) as u8;
+            let b = (0.6 * w1 + 0.4 * w2 - block * 0.9 + horizon).clamp(0.0, 255.0) as u8;
+            Rgb([r, g, b])
+        })
+    }
+
+    #[test]
+    fn extracts_tiled_watermark_from_offcenter_crop() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photo.png");
+        let output = dir.path().join("photo.watermarked.png");
+        textured_photo(420, 300, 1).save(&source).unwrap();
+
+        embed(&source, &output, "© Lumina EXIF · 抗裁剪测试", "k9").unwrap();
+
+        // 任意奇数偏移偏心裁切，仅保留约 20% 面积（无须视觉索引，仅靠分块 LSB 即可精准还原）
+        let full = image::open(&output).unwrap().to_rgba8();
+        let cropped = image::imageops::crop_imm(&full, 173, 97, 145, 118).to_image();
+        let crop_path = dir.path().join("cropped.png");
+        cropped.save(&crop_path).unwrap();
+
+        assert_eq!(
+            extract(&crop_path, "k9").unwrap().as_deref(),
+            Some("© Lumina EXIF · 抗裁剪测试")
+        );
+        assert!(extract(&crop_path, "wrong").unwrap().is_none());
+    }
+
+    #[test]
+    fn extracts_tiled_watermark_with_secondary_doodle_occlusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photo.png");
+        let output = dir.path().join("photo.watermarked.png");
+        textured_photo(480, 360, 2).save(&source).unwrap();
+
+        embed(&source, &output, "涂鸦贴纸遮挡抗性验证", "").unwrap();
+
+        // 偏心裁切并在画面上叠加 30% 面积的纯色贴纸/文字块涂抹
+        let full = image::open(&output).unwrap().to_rgba8();
+        let mut edited = image::imageops::crop_imm(&full, 55, 41, 320, 240).to_image();
+        for y in 20..120 {
+            for x in 30..210 {
+                edited.put_pixel(x, y, image::Rgba([245, 42, 88, 255]));
+            }
+        }
+        let edited_path = dir.path().join("doodled.png");
+        edited.save(&edited_path).unwrap();
+
+        assert_eq!(
+            extract(&edited_path, "").unwrap().as_deref(),
+            Some("涂鸦贴纸遮挡抗性验证")
+        );
+    }
+
+    #[test]
+    fn recognizes_offcenter_cropped_and_color_graded_jpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photo.png");
+        let output = dir.path().join("photo.watermarked.png");
+        textured_photo(600, 400, 3).save(&source).unwrap();
+
+        let outcome = embed(&source, &output, "调色+裁切+重压识别", "grade").unwrap();
+
+        // 偏心裁切（右下角 62%×62% 偏一点）+ 重度暖青电影调色 + 对比度拉升 + JPEG 二次压缩
+        let full = image::open(&output).unwrap().to_rgba8();
+        let mut crop = image::imageops::crop_imm(&full, 200, 130, 385, 258).to_image();
+        for px in crop.pixels_mut() {
+            let r = ((px[0] as f32 - 128.0) * 1.25 + 158.0).clamp(0.0, 255.0) as u8;
+            let g = ((px[1] as f32 - 128.0) * 1.15 + 118.0).clamp(0.0, 255.0) as u8;
+            let b = ((px[2] as f32 - 128.0) * 0.85 + 78.0).clamp(0.0, 255.0) as u8;
+            *px = image::Rgba([r, g, b, 255]);
+        }
+        let graded_jpg = dir.path().join("graded_crop.jpg");
+        DynamicImage::ImageRgba8(crop)
+            .save_with_format(&graded_jpg, ImageFormat::Jpeg)
+            .unwrap();
+
+        let records = [outcome.record];
+        let matched = recognize(&graded_jpg, "grade", &records).unwrap();
+        assert!(
+            matches!(matched, Some(Recognition::Visual(ref t)) if t == "调色+裁切+重压识别"),
+            "expected visual match, got {matched:?}"
+        );
+        assert!(recognize(&graded_jpg, "bad", &records).unwrap().is_none());
+    }
+
+    #[test]
+    fn recognizes_grayscale_and_overlay_secondary_creation_without_false_positives() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photo.png");
+        let output = dir.path().join("photo.watermarked.png");
+        textured_photo(540, 360, 7).save(&source).unwrap();
+
+        let outcome = embed(&source, &output, "黑白二创+贴字识别", "").unwrap();
+
+        // 转黑白 + 高反差曲线 + 底部叠条幅 + JPEG 压缩
+        let gray = image::open(&output).unwrap().grayscale().to_rgba8();
+        let mut remixed = gray;
+        for px in remixed.pixels_mut() {
+            let v = ((px[0] as f32 - 110.0) * 1.3 + 128.0).clamp(0.0, 255.0) as u8;
+            *px = image::Rgba([v, v, v, 255]);
+        }
+        for y in 318..360 {
+            for x in 0..540 {
+                remixed.put_pixel(x, y, image::Rgba([18, 18, 22, 255]));
+            }
+        }
+        let remixed_jpg = dir.path().join("bw_remix.jpg");
+        DynamicImage::ImageRgba8(remixed)
+            .save_with_format(&remixed_jpg, ImageFormat::Jpeg)
+            .unwrap();
+
+        let records = [outcome.record];
+        let matched = recognize(&remixed_jpg, "", &records).unwrap();
+        assert!(
+            matches!(matched, Some(Recognition::Visual(ref t)) if t == "黑白二创+贴字识别"),
+            "expected visual match on B&W remix, got {matched:?}"
+        );
+
+        // 另一张完全不同构图（即使同为上下分界风景结构）的纹理照片绝不能误报
+        let other_path = dir.path().join("unrelated.jpg");
+        let unrelated: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_fn(540, 360, |x, y| {
+            let fx = x as f32 / 540.0;
+            let fy = y as f32 / 360.0;
+            let dx = fx - 0.35;
+            let dy = fy - 0.42;
+            let rings = ((dx * dx + dy * dy).sqrt() * 26.0).sin() * 72.0 + 128.0;
+            let diag = if ((x + y * 2) / 36) % 2 == 0 {
+                32.0
+            } else {
+                -28.0
+            };
+            let horizon = if fy > 0.52 { 35.0 } else { -30.0 };
+            Rgb([
+                (rings + diag + horizon * 0.5).clamp(0.0, 255.0) as u8,
+                (255.0 - rings * 0.7 + diag * 0.4).clamp(0.0, 255.0) as u8,
+                (rings * 0.5 - diag + horizon).clamp(0.0, 255.0) as u8,
+            ])
+        });
+        unrelated
+            .save_with_format(&other_path, ImageFormat::Jpeg)
+            .unwrap();
+        assert!(recognize(&other_path, "", &records).unwrap().is_none());
+    }
+
+    #[test]
+    fn recognizes_mirrored_and_color_graded_remix() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photo.png");
+        let output = dir.path().join("photo.watermarked.png");
+        textured_photo(540, 360, 11).save(&source).unwrap();
+
+        let outcome = embed(&source, &output, "镜像翻转+调色二创识别", "m1").unwrap();
+
+        // 水平镜像 + 冷色调滤镜 + 裁掉四周边缘 + JPEG 重压缩
+        let full = image::open(&output).unwrap().to_rgba8();
+        let flipped = image::imageops::flip_horizontal(&full);
+        let mut remixed = image::imageops::crop_imm(&flipped, 32, 24, 470, 310).to_image();
+        for px in remixed.pixels_mut() {
+            let r = (px[0] as f32 * 0.78).clamp(0.0, 255.0) as u8;
+            let g = (px[1] as f32 * 1.05 + 12.0).clamp(0.0, 255.0) as u8;
+            let b = (px[2] as f32 * 1.25 + 28.0).clamp(0.0, 255.0) as u8;
+            *px = image::Rgba([r, g, b, 255]);
+        }
+        let remix_path = dir.path().join("mirrored_remix.jpg");
+        DynamicImage::ImageRgba8(remixed)
+            .save_with_format(&remix_path, ImageFormat::Jpeg)
+            .unwrap();
+
+        let records = [outcome.record];
+        let matched = recognize(&remix_path, "m1", &records).unwrap();
+        assert!(
+            matches!(matched, Some(Recognition::Visual(ref t)) if t == "镜像翻转+调色二创识别"),
+            "expected mirrored remix match, got {matched:?}"
+        );
+        assert!(recognize(&remix_path, "wrong", &records).unwrap().is_none());
     }
 }

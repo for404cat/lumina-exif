@@ -61,13 +61,14 @@ Every archive ships with a matching `.sha256` file; the combined list is in `SHA
 ### UI and browsing
 
 - Light ("Morning Dew") and Dark ("Night Dew") dual themes with restrained frosted-acrylic surfaces, dual-tone ambient canvas and 180 ms view transitions.
-- Built-in **English / Simplified Chinese** bilingual UI with live one-click switching in the top bar or Settings (no restart required, plus `--en` / `--zh` / `--lang` CLI flags).
+- Built-in **English / Simplified Chinese** bilingual UI with live switching inside the categorized Settings Center (no restart required, plus `--en` / `--zh` / `--lang` CLI flags).
+- Categorized Settings Center (**General / Performance / Workflow / Local API**): configure scan worker threads, batch EXIF write concurrency, HD compare decode ceiling (1200 / 1600 / 2400 px), external video confirmation, hiding quarantine/watermark output subfolders in Browse, and one-click `curl` copy for the local API.
 - Multiple folder tabs, each keeping its own filters, multi-selection set, statistics and unsaved edits.
 - Recursive scanning and a virtualized thumbnail grid with continuous zoom and `Ctrl` / `Shift` / `Ctrl+A` multi-selection.
 - Full-screen Lightbox (`Space` or clicking the preview): wheel zoom, double-click 2×, drag pan, arrow navigation, `S` to star, and closing via clicking blank margin, `Esc`, `Alt+←` or mouse Back side button.
 - Search by filename, camera or lens; filter by images/videos, subfolder or favorites; time sorting adds a clickable/draggable timeline.
 - Subfolder groups are shown as chips (two rows by default; expanded list is height-limited and virtualized).
-- Opening a video in an external player always asks for confirmation first.
+- Opening a video in an external player asks for confirmation by default (toggleable in Settings for instant playback).
 
 ### Metadata, batch workbench and online map GPS picker
 
@@ -92,8 +93,8 @@ Every archive ships with a matching `.sha256` file; the combined list is in `SHA
 ### Statistics and watermarking
 
 - File counts and sizes, format/brand/model/lens/resolution distributions, year/month charts, exposure distributions, GPS points and location clusters.
-- Generate an LSB watermark in a PNG copy without modifying the original. Supports passphrase scrambling and local extraction.
-- A local visual index handles screenshots, scaling and second-generation JPEG compression. LSB is not encryption.
+- **v2 Crop- & Remix-Resilient Invisible Watermark**: writes an 8-bit PNG copy without modifying the original, with optional passphrase scrambling. Uses **64×64 self-synchronizing tiled LSB with majority voting** so off-center crops (≥64 px) and local sticker/doodle occlusion still recover exact text directly.
+- **Multi-Scale Color-Invariant Visual Matching**: stores 20-anchor dual-axis gradient + 32×32 DCT structural hashes with horizontal mirror matching—surviving **heavy color grading/LUTs, B&W filters, flips, aspect crops, text overlays, and JPEG recompression**. LSB is not encryption.
 
 ### Local API
 

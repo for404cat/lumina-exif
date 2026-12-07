@@ -22,7 +22,6 @@ impl ExifStudioApp {
         let mut open_folder = false;
         let mut open_settings = false;
         let mut toggle_theme = false;
-        let mut toggle_lang = false;
         let mut next_view = None;
 
         egui::Panel::top("app-top-bar")
@@ -120,18 +119,10 @@ impl ExifStudioApp {
                             i18n::tr("设置", "Settings"),
                             self.show_settings,
                         )
+                        .hover_tip(i18n::tr("打开设置中心 (Ctrl+,)", "Open Settings (Ctrl+,)"))
                         .clicked()
                         {
                             open_settings = true;
-                        }
-                        if top_bar_action_button(ui, self.settings.language.short_label(), false)
-                            .hover_tip(i18n::tr(
-                                "切换界面语言（中文 / English）",
-                                "Switch interface language (English / 简体中文)",
-                            ))
-                            .clicked()
-                        {
-                            toggle_lang = true;
                         }
                         if theme_toggle_button(ui, self.settings.theme)
                             .hover_tip(i18n::tr(
@@ -157,17 +148,6 @@ impl ExifStudioApp {
             self.settings_draft.theme = self.settings.theme;
             self.settings.save();
             widgets::apply_theme(root.ctx(), self.settings.theme);
-            root.ctx().request_repaint();
-        }
-        if toggle_lang {
-            let next_lang = self.settings.language.toggle();
-            self.settings.language = next_lang;
-            self.settings_draft.language = next_lang;
-            i18n::set(next_lang);
-            self.settings.save();
-            root.ctx().send_viewport_cmd(egui::ViewportCommand::Title(
-                next_lang.window_title().to_string(),
-            ));
             root.ctx().request_repaint();
         }
         if open_folder {

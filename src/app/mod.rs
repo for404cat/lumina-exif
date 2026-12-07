@@ -44,6 +44,7 @@ use self::helpers::{
     default_collapsed_groups, duplicates_total_pages, entry_key, folder_title, go_duplicates_page,
     is_previewable, refresh_filter, same_folder,
 };
+use self::settings::SettingsSection;
 pub use self::tab::ViewTab;
 use self::tab::{
     DUPLICATES_WATERFALL_CHUNK, DeleteRequest, DetailTab, DuplicateCompare, FolderTab,
@@ -53,15 +54,13 @@ use self::tab::{
 pub(super) const THUMB_SIZE: u32 = 112;
 pub(super) const THUMB_LARGE_SIZE: u32 = 256;
 pub(super) const PREVIEW_MAX: u32 = 1600;
-/// 独立的高清对比通道：1600px 真高清解码，彻底避免 256px 缩略图拉伸糊成一坨。
-pub(super) const COMPARE_MAX: u32 = 1600;
 const MAX_THUMB_TEXTURES: usize = 256;
 const MAX_COMPARE_TEXTURES: usize = 16;
 pub(super) const MAX_THUMB_INFLIGHT: usize = 48;
 pub(super) const THUMB_VARIANT: u32 = 1;
 const PREVIEW_VARIANT: u32 = 2;
 pub(super) const THUMB_LARGE_VARIANT: u32 = 3;
-pub(super) const COMPARE_VARIANT: u32 = 4;
+const COMPARE_VARIANTS: [u32; 3] = [4, 41, 43];
 pub(super) const GRID_SPACING: f32 = 7.0;
 const API_PUBLISH_INTERVAL: Duration = Duration::from_millis(1000);
 const MAX_CONCURRENT_SCANS: usize = 2;
@@ -145,6 +144,8 @@ pub struct LaunchOptions {
     pub initial_view: Option<ViewTab>,
     pub theme_override: Option<ThemeMode>,
     pub lang_override: Option<Language>,
+    pub open_settings: bool,
+    pub settings_tab: Option<String>,
 }
 
 pub struct ExifStudioApp {
@@ -174,6 +175,7 @@ pub struct ExifStudioApp {
     pub(super) meta_cache: Arc<MetadataCache>,
     pub(super) settings: Settings,
     pub(super) settings_draft: Settings,
+    settings_section: SettingsSection,
     pub(super) show_settings: bool,
     pub(super) watermark_dialog: Option<WatermarkDialog>,
     pub(super) pending_open_video: Option<PathBuf>,
@@ -205,6 +207,8 @@ impl ExifStudioApp {
                 initial_view: open_stats.then_some(ViewTab::Stats),
                 theme_override: None,
                 lang_override: None,
+                open_settings: false,
+                settings_tab: None,
             },
         )
     }
@@ -260,6 +264,7 @@ impl ExifStudioApp {
             meta_cache,
             settings,
             settings_draft,
+            settings_section: SettingsSection::General,
             show_settings: false,
             watermark_dialog: None,
             pending_open_video: None,
@@ -297,6 +302,12 @@ impl ExifStudioApp {
             }
         }
         app.settings_draft = app.settings.clone();
+        if options.open_settings {
+            app.show_settings = true;
+            if let Some(tab) = options.settings_tab.as_deref() {
+                app.settings_section = SettingsSection::from_arg(tab);
+            }
+        }
         app
     }
 
@@ -312,7 +323,7 @@ impl ExifStudioApp {
         self.compare_pending.insert(key);
         self.compare_loader.request(ImageJob {
             path,
-            max_size: COMPARE_MAX,
+            max_size: self.settings.compare_max_px,
             orientation,
             cache_key: key,
         });
@@ -485,7 +496,12 @@ impl ExifStudioApp {
 
     fn try_start_scan(&mut self, tab: &mut FolderTab) -> bool {
         let cache = self.meta_cache.clone();
-        match scan::start_scan(tab.folder.clone(), tab.recursive, cache) {
+        match scan::start_scan(
+            tab.folder.clone(),
+            tab.recursive,
+            self.settings.scan_threads,
+            cache,
+        ) {
             Ok(handle) => {
                 tab.scan = Some(handle);
                 tab.scan_queued = false;
@@ -992,11 +1008,13 @@ impl ExifStudioApp {
                 self.thumb_lru.retain(|item| *item != key);
             }
         }
-        let hd_key = entry_key(entry, COMPARE_VARIANT);
-        self.compare_pending.remove(&hd_key);
-        self.compare_failed.remove(&hd_key);
-        if self.compare_textures.remove(&hd_key).is_some() {
-            self.compare_lru.retain(|item| *item != hd_key);
+        for variant in COMPARE_VARIANTS {
+            let hd_key = entry_key(entry, variant);
+            self.compare_pending.remove(&hd_key);
+            self.compare_failed.remove(&hd_key);
+            if self.compare_textures.remove(&hd_key).is_some() {
+                self.compare_lru.retain(|item| *item != hd_key);
+            }
         }
     }
 
@@ -1010,6 +1028,10 @@ impl ExifStudioApp {
         let mut api_changed = false;
         let ratings = &self.ratings;
         let photo_sort = self.settings.photo_sort;
+        let hidden_subfolders = self.settings.hide_output_subfolders.then_some((
+            self.settings.quarantine_folder.as_str(),
+            self.settings.watermark_folder.as_str(),
+        ));
 
         for tab in &mut self.tabs {
             let (messages, disconnected) = {
@@ -1094,7 +1116,7 @@ impl ExifStudioApp {
                 tab.favorites_dirty = true;
                 tab.folder_groups_dirty = true;
                 tab.entry_index_dirty = true;
-                refresh_filter(tab, ratings, photo_sort);
+                refresh_filter(tab, ratings, photo_sort, hidden_subfolders);
                 tab.stats_dirty = true;
                 if let Some(path) = tab.pending_select.take()
                     && tab.entries.iter().any(|entry| entry.path == path)
@@ -1272,6 +1294,10 @@ impl ExifStudioApp {
         let open = ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::O));
         if open {
             self.choose_folder(ctx);
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
+            self.open_settings();
             return;
         }
         let Some(index) = self.active else {
@@ -1738,11 +1764,21 @@ impl ExifStudioApp {
                 tab.duplicates_scroll_top = true;
             }
         }
-        if previous.photo_sort != self.settings.photo_sort {
+        if previous.photo_sort != self.settings.photo_sort
+            || previous.hide_output_subfolders != self.settings.hide_output_subfolders
+            || previous.quarantine_folder != self.settings.quarantine_folder
+            || previous.watermark_folder != self.settings.watermark_folder
+        {
             for tab in &mut self.tabs {
                 tab.filter_dirty = true;
                 tab.reset_list_scroll = true;
             }
+        }
+        if previous.compare_max_px != self.settings.compare_max_px {
+            self.compare_pending.clear();
+            self.compare_failed.clear();
+            self.compare_textures.clear();
+            self.compare_lru.clear();
         }
         if previous.duplicates_sort != self.settings.duplicates_sort {
             for tab in &mut self.tabs {
@@ -1813,6 +1849,7 @@ impl ExifStudioApp {
         }
         let text = dialog.text.clone();
         let passphrase = dialog.passphrase.clone();
+        let robust = self.settings.watermark_robust;
         let (tx, rx) = mpsc::channel();
         dialog.busy = true;
         dialog.receiver = Some(rx);
@@ -1821,8 +1858,9 @@ impl ExifStudioApp {
         std::thread::Builder::new()
             .name("exif-watermark-embed".to_string())
             .spawn(move || {
-                let result = watermark::embed(&source, &output, &text, &passphrase)
-                    .map(WatermarkOutcome::Embedded);
+                let result =
+                    watermark::embed_with_options(&source, &output, &text, &passphrase, robust)
+                        .map(WatermarkOutcome::Embedded);
                 let _ = tx.send(result);
             })
             .expect("无法启动水印线程");
@@ -1888,9 +1926,13 @@ impl ExifStudioApp {
                     dialog.message = Some((
                         true,
                         if outcome.metadata_copied {
-                            "水印副本已生成".to_string()
+                            i18n::tr("水印副本已生成", "Watermarked copy created").to_string()
                         } else {
-                            "水印副本已生成（原文件没有可复制的 EXIF）".to_string()
+                            i18n::tr(
+                                "水印副本已生成（原文件没有可复制的 EXIF）",
+                                "Watermarked copy created (no EXIF metadata to copy)",
+                            )
+                            .to_string()
                         },
                     ));
                     dialog.extracted = None;
@@ -1898,18 +1940,36 @@ impl ExifStudioApp {
                     record = Some(outcome.record);
                 }
                 Ok(WatermarkOutcome::Extracted(Some(Recognition::Embedded(text)))) => {
-                    dialog.message = Some((true, "已识别隐写水印".to_string()));
+                    dialog.message = Some((
+                        true,
+                        i18n::tr(
+                            "已直接还原隐写水印（支持原图/任意裁剪/局部遮挡）",
+                            "Extracted embedded watermark (lossless / cropped / occluded)",
+                        )
+                        .to_string(),
+                    ));
                     dialog.extracted = Some(text);
                 }
                 Ok(WatermarkOutcome::Extracted(Some(Recognition::Visual(text)))) => {
                     dialog.message = Some((
                         true,
-                        "已通过视觉指纹识别水印（适用于截图/二次压缩）".to_string(),
+                        i18n::tr(
+                            "已通过多尺度视觉指纹溯源（适用于裁切/调色/滤镜/镜像/二创/重压）",
+                            "Matched via multi-scale visual index (crop / color-grade / mirror / remix / JPEG)",
+                        )
+                        .to_string(),
                     ));
                     dialog.extracted = Some(text);
                 }
                 Ok(WatermarkOutcome::Extracted(None)) => {
-                    dialog.message = Some((false, "未检测到水印（或口令不正确）".to_string()));
+                    dialog.message = Some((
+                        false,
+                        i18n::tr(
+                            "未检测到水印（或口令不正确）",
+                            "No watermark detected (or incorrect passphrase)",
+                        )
+                        .to_string(),
+                    ));
                     dialog.extracted = None;
                 }
                 Err(error) => {
@@ -1980,7 +2040,11 @@ impl ExifStudioApp {
         if tab.filter_dirty
             && (!tab.scanning || tab.last_filter_refresh.elapsed() >= SCAN_FILTER_INTERVAL)
         {
-            refresh_filter(tab, &self.ratings, self.settings.photo_sort);
+            let hidden = self.settings.hide_output_subfolders.then_some((
+                self.settings.quarantine_folder.as_str(),
+                self.settings.watermark_folder.as_str(),
+            ));
+            refresh_filter(tab, &self.ratings, self.settings.photo_sort, hidden);
         }
         if !tab.scanning && tab.entry_index_dirty {
             tab.rebuild_entry_index();

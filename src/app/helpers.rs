@@ -106,6 +106,31 @@ pub fn entry_time_seconds(entry: &MediaEntry) -> i64 {
         .unwrap_or(i64::MIN)
 }
 
+fn path_in_hidden_subfolder(path: &Path, root: &Path, quarantine: &str, watermark: &str) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let Some(parent) = rel.parent() else {
+        return false;
+    };
+    for comp in parent.components() {
+        if let std::path::Component::Normal(name) = comp {
+            let text = name.to_string_lossy();
+            let matches_hidden = if cfg!(windows) {
+                (!quarantine.is_empty() && text.eq_ignore_ascii_case(quarantine))
+                    || (!watermark.is_empty() && text.eq_ignore_ascii_case(watermark))
+            } else {
+                (!quarantine.is_empty() && text == quarantine)
+                    || (!watermark.is_empty() && text == watermark)
+            };
+            if matches_hidden {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn entry_pixels(entry: &MediaEntry) -> u64 {
     let (width, height) = match entry.kind {
         MediaKind::Image => entry
@@ -125,13 +150,24 @@ pub fn entry_pixels(entry: &MediaEntry) -> u64 {
     }
 }
 
-pub fn refresh_filter(tab: &mut FolderTab, ratings: &RatingCatalog, sort: PhotoSort) {
+pub fn refresh_filter(
+    tab: &mut FolderTab,
+    ratings: &RatingCatalog,
+    sort: PhotoSort,
+    hidden_subfolders: Option<(&str, &str)>,
+) {
     let query = tab.search.trim().to_lowercase();
+    let root = tab.folder.clone();
     tab.filtered = tab
         .entries
         .iter()
         .enumerate()
         .filter(|(_, entry)| {
+            if let Some((quarantine, watermark)) = hidden_subfolders
+                && path_in_hidden_subfolder(&entry.path, &root, quarantine, watermark)
+            {
+                return false;
+            }
             if tab.kind_filter == KindFilter::Images && entry.kind != MediaKind::Image {
                 return false;
             }
@@ -1691,5 +1727,34 @@ mod tests {
         assert!(!f1.exists());
         assert_eq!(fs::read(&existing).unwrap(), b"old-dup");
         assert_eq!(fs::read(dest.join("dup_1.jpg")).unwrap(), b"new-dup");
+    }
+
+    #[test]
+    fn hides_only_quarantine_and_watermark_subfolders() {
+        let root = Path::new("D:/photos");
+        assert!(path_in_hidden_subfolder(
+            Path::new("D:/photos/_exif_studio_duplicates/a.jpg"),
+            root,
+            "_exif_studio_duplicates",
+            "watermarked"
+        ));
+        assert!(path_in_hidden_subfolder(
+            Path::new("D:/photos/trip/watermarked/b.png"),
+            root,
+            "_exif_studio_duplicates",
+            "watermarked"
+        ));
+        assert!(!path_in_hidden_subfolder(
+            Path::new("D:/photos/watermarked.png"),
+            root,
+            "_exif_studio_duplicates",
+            "watermarked"
+        ));
+        assert!(!path_in_hidden_subfolder(
+            Path::new("D:/photos/trip/c.jpg"),
+            root,
+            "_exif_studio_duplicates",
+            "watermarked"
+        ));
     }
 }

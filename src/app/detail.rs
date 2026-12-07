@@ -121,7 +121,15 @@ impl ExifStudioApp {
             platform::reveal_in_file_manager(&entry.path);
         }
         if play_video {
-            self.pending_open_video = Some(entry.path.clone());
+            if self.settings.confirm_external_video {
+                self.pending_open_video = Some(entry.path.clone());
+            } else {
+                platform::open_file(&entry.path);
+                self.set_toast(
+                    ToastKind::Success,
+                    i18n::tr("已交给系统播放器打开", "Opened in system player"),
+                );
+            }
         }
         if open_lightbox {
             tab.lightbox = Some(LightboxState::default());
@@ -266,7 +274,15 @@ impl ExifStudioApp {
             self.request_preview(entry);
         }
         if play_video {
-            self.pending_open_video = Some(entry.path.clone());
+            if self.settings.confirm_external_video {
+                self.pending_open_video = Some(entry.path.clone());
+            } else {
+                platform::open_file(&entry.path);
+                self.set_toast(
+                    ToastKind::Success,
+                    i18n::tr("已交给系统播放器打开", "Opened in system player"),
+                );
+            }
         }
         if open_lightbox {
             tab.lightbox = Some(LightboxState::default());
@@ -1847,13 +1863,21 @@ impl ExifStudioApp {
         }
         let started = std::time::Instant::now();
         let make_backup = self.settings.backup;
-        // 发挥 Rust 原生多线程优势：按 CPU 核心数并发读写 EXIF，大批量提速 4–8×
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(8)
-            .min(paths.len())
-            .max(1);
+        // 发挥 Rust 原生多线程优势：按设置或 CPU 核心数并发读写 EXIF
+        let workers = if self.settings.batch_write_threads > 0 {
+            self.settings
+                .batch_write_threads
+                .clamp(1, 16)
+                .min(paths.len())
+                .max(1)
+        } else {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(8)
+                .min(paths.len())
+                .max(1)
+        };
         let chunk_size = paths.len().div_ceil(workers);
         let mut results: Vec<(PathBuf, Result<(), String>)> = Vec::with_capacity(paths.len());
 

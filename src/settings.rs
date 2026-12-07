@@ -11,6 +11,8 @@ const DEFAULT_CACHE_LIMIT_MB: u64 = 1024;
 const DEFAULT_API_PORT: u16 = 7420;
 const MIN_CACHE_LIMIT_MB: u64 = 64;
 const MAX_CACHE_LIMIT_MB: u64 = 65_536;
+pub const DEFAULT_COMPARE_MAX_PX: u32 = 1600;
+pub const COMPARE_MAX_PRESETS: [u32; 3] = [1200, 1600, 2400];
 pub const DEFAULT_QUARANTINE_FOLDER: &str = "_exif_studio_duplicates";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +116,12 @@ pub struct Settings {
     pub cache_limit_mb: u64,
     pub backup: bool,
     pub show_raw_tags: bool,
+    pub confirm_external_video: bool,
+    pub hide_output_subfolders: bool,
+    pub scan_threads: usize,
+    pub batch_write_threads: usize,
+    pub compare_max_px: u32,
+    pub watermark_robust: bool,
     pub thumbnail_zoom: f32,
     pub watermark_folder: String,
     pub quarantine_folder: String,
@@ -135,6 +143,12 @@ impl Default for Settings {
             cache_limit_mb: DEFAULT_CACHE_LIMIT_MB,
             backup: true,
             show_raw_tags: false,
+            confirm_external_video: true,
+            hide_output_subfolders: false,
+            scan_threads: 0,
+            batch_write_threads: 0,
+            compare_max_px: DEFAULT_COMPARE_MAX_PX,
+            watermark_robust: true,
             thumbnail_zoom: 0.22,
             watermark_folder: "watermarked".to_string(),
             quarantine_folder: DEFAULT_QUARANTINE_FOLDER.to_string(),
@@ -205,6 +219,9 @@ impl Settings {
         self.cache_limit_mb = self
             .cache_limit_mb
             .clamp(MIN_CACHE_LIMIT_MB, MAX_CACHE_LIMIT_MB);
+        self.scan_threads = self.scan_threads.min(32);
+        self.batch_write_threads = self.batch_write_threads.min(16);
+        self.compare_max_px = normalize_compare_max_px(self.compare_max_px);
         self.thumbnail_zoom = self.thumbnail_zoom.clamp(0.0, 1.0);
         self.watermark_folder = sanitize_subfolder(&self.watermark_folder, "watermarked");
         self.quarantine_folder =
@@ -221,8 +238,26 @@ impl Settings {
         }
     }
 
+    pub fn effective_compare_variant(&self) -> u32 {
+        match self.compare_max_px {
+            1200 => 41,
+            2400 => 43,
+            _ => 4,
+        }
+    }
+
     fn path() -> PathBuf {
         platform::config_dir().join("settings.json")
+    }
+}
+
+fn normalize_compare_max_px(value: u32) -> u32 {
+    if value <= 1350 {
+        1200
+    } else if value >= 2000 {
+        2400
+    } else {
+        1600
     }
 }
 
@@ -253,12 +288,18 @@ mod tests {
             cache_limit_mb: 1,
             api_port: 80,
             quarantine_folder: "../bad".to_string(),
+            scan_threads: 99,
+            batch_write_threads: 99,
+            compare_max_px: 5000,
             ..Settings::default()
         };
         settings.normalize();
         assert_eq!(settings.cache_limit_mb, MIN_CACHE_LIMIT_MB);
         assert_eq!(settings.api_port, DEFAULT_API_PORT);
         assert_eq!(settings.quarantine_folder, DEFAULT_QUARANTINE_FOLDER);
+        assert_eq!(settings.scan_threads, 32);
+        assert_eq!(settings.batch_write_threads, 16);
+        assert_eq!(settings.compare_max_px, 2400);
     }
 
     #[test]
@@ -274,5 +315,11 @@ mod tests {
         );
         assert_eq!(settings.photo_sort, PhotoSort::Filename);
         assert_eq!(settings.duplicates_sort, DuplicateSort::Count);
+        assert!(settings.confirm_external_video);
+        assert!(!settings.hide_output_subfolders);
+        assert!(settings.watermark_robust);
+        assert_eq!(settings.scan_threads, 0);
+        assert_eq!(settings.batch_write_threads, 0);
+        assert_eq!(settings.compare_max_px, DEFAULT_COMPARE_MAX_PX);
     }
 }

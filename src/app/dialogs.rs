@@ -557,6 +557,7 @@ impl ExifStudioApp {
     }
 
     pub(super) fn show_watermark_dialog(&mut self, ctx: &egui::Context) {
+        let robust = self.settings.watermark_robust;
         let Some(dialog) = self.watermark_dialog.as_mut() else {
             return;
         };
@@ -631,10 +632,17 @@ impl ExifStudioApp {
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(i18n::tr(
-                        "写入会生成 8-bit PNG 副本（不修改原图），同时登记本地感知指纹用于截图/重压缩识别。",
-                        "Writes an 8-bit PNG copy without altering the original, and registers a local visual fingerprint for recompressed matching.",
-                    ))
+                    RichText::new(if robust {
+                        i18n::tr(
+                            "写入生成 8-bit PNG 副本（不改原图）：已启用 v2 抗裁剪分块隐写 + 多尺度抗调色/抗镜像/抗二创视觉指纹。",
+                            "Writes an 8-bit PNG copy (original untouched): v2 tiled crop-resilient LSB + multi-scale color/mirror/remix visual index enabled.",
+                        )
+                    } else {
+                        i18n::tr(
+                            "写入生成 8-bit PNG 副本（不改原图）：标准隐写模式（可在「设置 → 工作流与水印」开启 v2 抗裁剪与抗二创增强）。",
+                            "Writes an 8-bit PNG copy (original untouched): standard mode (enable v2 crop & remix resilience in Settings → Workflow).",
+                        )
+                    })
                     .size(10.5)
                     .color(p.coffee),
                 );

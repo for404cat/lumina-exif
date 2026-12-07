@@ -24,8 +24,7 @@ use super::tab::{
     QuarantineRequest, ViewTab,
 };
 use super::{
-    COMPARE_MAX, COMPARE_VARIANT, ExifStudioApp, GRID_SPACING, MAX_THUMB_INFLIGHT,
-    THUMB_LARGE_SIZE, THUMB_LARGE_VARIANT,
+    ExifStudioApp, GRID_SPACING, MAX_THUMB_INFLIGHT, THUMB_LARGE_SIZE, THUMB_LARGE_VARIANT,
 };
 
 const GROUP_PREVIEW_LIMIT: usize = 12;
@@ -959,6 +958,8 @@ impl ExifStudioApp {
             index: cmp.candidate_index,
             total: item_count,
         });
+        let compare_max_px = self.settings.compare_max_px;
+        let compare_variant = self.settings.effective_compare_variant();
         ui.columns(2, |columns| {
             pane_rects.push(hd_compare_pane(
                 &mut columns[0],
@@ -973,6 +974,8 @@ impl ExifStudioApp {
                     peer: cand_item,
                     entry: base_entry.as_ref(),
                     img_h,
+                    compare_max_px,
+                    compare_variant,
                     allow_set_base: false,
                     footer_nav: group_nav,
                 },
@@ -1001,6 +1004,8 @@ impl ExifStudioApp {
                     peer: base_item,
                     entry: cand_entry.as_ref(),
                     img_h,
+                    compare_max_px,
+                    compare_variant,
                     allow_set_base: true,
                     footer_nav: cand_nav,
                 },
@@ -1238,6 +1243,8 @@ struct ComparePaneSpec<'a> {
     peer: &'a DuplicateItem,
     entry: Option<&'a MediaEntry>,
     img_h: f32,
+    compare_max_px: u32,
+    compare_variant: u32,
     allow_set_base: bool,
     footer_nav: Option<PaneFooterNav>,
 }
@@ -1316,7 +1323,7 @@ fn hd_compare_pane(
         let mut hd_tex: Option<&egui::TextureHandle> = None;
 
         if let Some(entry) = spec.entry {
-            let hd_key = entry_key(entry, COMPARE_VARIANT);
+            let hd_key = entry_key(entry, spec.compare_variant);
             hd_tex = hd_textures.get(&hd_key);
             is_hd_ready = hd_tex.is_some();
             if !is_hd_ready
@@ -1362,7 +1369,7 @@ fn hd_compare_pane(
 
         // 右上角高清状态小标签（区分高清就绪 vs 缩略图加载过渡）
         let badge_text = if is_hd_ready {
-            format!("HD {}px", COMPARE_MAX)
+            format!("HD {}px", spec.compare_max_px)
         } else {
             i18n::tr("高清解码中…", "Decoding HD…").to_string()
         };

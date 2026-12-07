@@ -43,6 +43,7 @@ struct Candidate {
 pub fn start_scan(
     folder: PathBuf,
     recursive: bool,
+    max_workers: usize,
     cache: Arc<MetadataCache>,
 ) -> Result<ScanHandle, String> {
     let (tx, rx) = mpsc::channel();
@@ -123,11 +124,15 @@ pub fn start_scan(
                 let candidates = Arc::new(candidates);
                 let next = Arc::new(AtomicUsize::new(0));
                 let (result_tx, result_rx) = mpsc::channel::<(usize, Option<MediaEntry>)>();
-                let workers = std::thread::available_parallelism()
-                    .map(|value| value.get())
-                    .unwrap_or(4)
-                    .clamp(4, WORKER_LIMIT)
-                    .min(total);
+                let workers = if max_workers > 0 {
+                    max_workers.clamp(1, 32).min(total)
+                } else {
+                    std::thread::available_parallelism()
+                        .map(|value| value.get())
+                        .unwrap_or(4)
+                        .clamp(4, WORKER_LIMIT)
+                        .min(total)
+                };
 
                 for index in 0..workers {
                     let candidates = candidates.clone();
