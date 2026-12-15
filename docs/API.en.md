@@ -125,7 +125,10 @@ Response:
       "container": null,
       "fps": null,
       "duration_secs": null,
-      "read_error": null
+      "read_error": null,
+      "selected": false,
+      "favorite": true,
+      "annotation": null
     }
   ]
 }
@@ -162,16 +165,18 @@ Failure:
 | Code | Meaning |
 | --- | --- |
 | 200 | Success |
-| 400 | `/v1/file` is missing `path` |
+| 400 | Missing `path` query param or invalid JSON body |
 | 401 | Missing or wrong Bearer token |
+| 403 | Annotation write toggle is disabled in Settings |
 | 404 | Unknown folder, file or endpoint |
-| 405 | Method is not GET |
+| 405 | Unsupported HTTP method (only `GET / POST / DELETE`) |
+| 413 | `POST /v1/annotations` payload exceeds 4 MB |
 
 ## Consistency
 
-The UI marks the API dirty when scan state, entries or settings change, and publishes at most once per second. Consumers therefore read a read-only snapshot:
+The UI marks the API dirty when scan state, selection, favorites, entries or settings change, and publishes at most once per second; annotations are read and written live through the shared `AnnotationStore`:
 
 - During scanning it may contain a partial file set.
-- Ratings, filters and the current selection are not part of the API.
+- `selected`, `favorite`, and `/v1/selection` sync with each snapshot; UI search/filter predicates themselves are not exposed.
 - External file changes are reflected only after a rescan.
 - When the API is enabled, every publish builds `ApiFile` for all open entries. At tens of thousands of files this is measurable CPU work; turn it off when not needed.

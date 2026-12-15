@@ -80,9 +80,10 @@ Every archive ships with a matching `.sha256` file; the combined list is in `SHA
 - **Interactive keyless online map picker**: embedded interactive map and full-screen map modal with Nominatim place search and direct `lat, lon` jump. Ships with 5 keyless public tile styles (**Golden Dark**, **ArcGIS Dark Gray**, **ArcGIS Light Gray**, **OSM Standard**, **ArcGIS Satellite**) and local disk caching via native WinHTTP on Windows (auto system proxy) or system `curl` on Unix.
 - Damaged, truncated or unsupported images show a short message; the raw error stays in a hover tooltip.
 
-### Duplicate detection and HD compare workspace
+### Duplicate detection, basic auto-cull and HD compare workspace
 
 - Rewritten `v2` vision engine: exact SHA-256 deduplication + 32×32 separable 2D DCT `pHash` + 128-bit H+V `dHash` + exposure-tolerant 4×4 spatial YCbCr color grid + full-resolution 5-ROI Tenengrad/Laplacian optical sharpness scoring.
+- **Zero-dependency basic auto-cull**: combines highlight/shadow clipping ratios, optical sharpness, and burst winners to assign non-destructive Pick / Maybe / Reject badges locally; heavier semantic/blink/aesthetic models plug in externally via `lumina-plugin/1`.
 - 4 live sensitivity presets (**Exact Only / Strict / Balanced / Loose**) that re-cluster instantly without re-decoding photos.
 - Single-click focuses an item in the list without popping up an intrusive modal; double-click or "HD Compare" opens a full-pane **1600 px side-by-side compare workspace**:
   - Dedicated 1600 px HD decode channel with synchronized 1×–6× zoom/pan and winner highlights across resolution, size, sharpness and overall score.
@@ -90,15 +91,16 @@ Every archive ships with a matching `.sha256` file; the combined list is in `SHA
   - Supports returning via clicking blank margin, `Esc`, `Alt+←` or mouse Back side button, plus safe quarantine folder or Recycle Bin cleanup.
 - Paged (20 groups/page) and waterfall views; sort by count, reclaimable bytes, similarity, time or resolution.
 
-### Statistics and watermarking
+### Statistics footprint map, EXIF frames and watermarking
 
-- File counts and sizes, format/brand/model/lens/resolution distributions, year/month charts, exposure distributions, GPS points and location clusters.
-- **v2 Crop- & Remix-Resilient Invisible Watermark**: writes an 8-bit PNG copy without modifying the original, with optional passphrase scrambling. Uses **64×64 self-synchronizing tiled LSB with majority voting** so off-center crops (≥64 px) and local sticker/doodle occlusion still recover exact text directly.
+- **Interactive GPS footprint map & analytics**: aggregates counts, sizes, formats, gear, adaptive year/month distributions and exposure triangles; GPS locations render directly on the keyless open map engine (5 styles, auto-fit bounds, count bubbles, and bidirectional click-to-locate cluster cards).
+- **EXIF Frame Watermark (custom brand logos + private-logo override)**: 4 presets (Classic White, Darkroom Gold, Blur Card, Polaroid Film) with live preview and multi-threaded batch export; auto-strips camera model suffixes to detect the brand and match **9 distinct original SDF parody emblems** (Red-Dot Optik, Amber `α`, Crimson `C`, Obsidian `L` for Panasonic/LUMIX, Nikon `N`, Fuji `F`, Hasselblad `H`, Rangefinder, Lumina Dual-Iris), with one-click brand logo binding right inside the dialog and a global **Private Logo Only** override; includes `Original / 4K / Social 2560px` output tiers and dual-watermark output choices (lightweight JPEG with visual fingerprint vs. lossless 3-channel RGB PNG with pixel LSB).
+- **v2 Crop- & Remix-Resilient Invisible Watermark**: writes an optimized 8-bit PNG copy (auto-strips redundant alpha on opaque photos with Adaptive filtering) without modifying the original, with optional passphrase scrambling. Uses **64×64 self-synchronizing tiled LSB with majority voting** so off-center crops (≥64 px) and local sticker/doodle occlusion still recover exact text directly.
 - **Multi-Scale Color-Invariant Visual Matching**: stores 20-anchor dual-axis gradient + 32×32 DCT structural hashes with horizontal mirror matching—surviving **heavy color grading/LUTs, B&W filters, flips, aspect crops, text overlays, and JPEG recompression**. LSB is not encryption.
 
-### Local API
+### Local plugin API (`lumina-plugin/1`)
 
-Disabled by default. When enabled, it listens only on `127.0.0.1`, requires a Bearer token, is read-only, and returns metadata only for already-opened folders. See [docs/API.en.md](docs/API.en.md).
+Disabled by default. When enabled, it listens only on `127.0.0.1` with Bearer token auth: plugins can query open folders, active selection and EXIF metadata, and optionally write back non-destructive scores, pick/reject statuses and tags from local (ONNX/Ollama) or cloud vision models—**never modifying original files**. See [docs/API.en.md](docs/API.en.md) and [docs/PLUGINS.en.md](docs/PLUGINS.en.md).
 
 ## Supported formats
 
@@ -229,27 +231,30 @@ src/
 ├── i18n.rs            # bilingual English / Simplified Chinese localization
 ├── video.rs           # MP4/MOV container parser
 ├── video_poster.rs
-├── vision.rs          # SHA-256, pHash, H+V dHash, YCbCr color grid and ROI sharpness
-├── watermark.rs       # LSB watermark and visual index
-├── stats.rs
+├── vision.rs          # SHA-256, pHash, H+V dHash, YCbCr color grid, ROI sharpness & basic auto-cull
+├── frame_watermark.rs # EXIF frame watermark, 9 original SDF badges, custom/private logos & sizing
+├── watermark.rs       # v2 tiled LSB watermark, optimized PNG output & 20-anchor visual index
+├── annotations.rs     # thread-safe non-destructive cull/plugin annotation store
+├── stats.rs           # media analytics and GPS footprint cluster aggregation
 ├── cache.rs           # thumbnail disk cache
 ├── metacache.rs       # metadata cache
 ├── catalog.rs         # ratings
 ├── settings.rs
-├── api.rs
+├── api.rs             # loopback bidirectional plugin HTTP API (lumina-plugin/1)
 ├── platform.rs        # paths, fonts, OS Recycle Bin/Trash and external launchers
-└── widgets.rs         # dual-theme palette, unified buttons and charts
+└── widgets.rs         # dual-theme palette, cached ambient canvas, unified buttons and charts
 ```
 
-`site/` contains the GitHub Pages landing page; `docs/` contains architecture, development and API documentation.
+`site/` contains the GitHub Pages landing page; `docs/` contains architecture, development, frame/plugin and API documentation.
 
 See [docs/ARCHITECTURE.en.md](docs/ARCHITECTURE.en.md) for the scan pipeline, caches, threading model, state invariants and performance constraints.
 
 ## Documentation
 
+- [EXIF frames & plugin guide](docs/PLUGINS.en.md): custom brand/private logos, dual-watermark modes and local/cloud AI culling plugin examples.
+- [Local API](docs/API.en.md): `lumina-plugin/1` endpoints, parameters, response shapes and security boundaries.
 - [Architecture and internals](docs/ARCHITECTURE.en.md): data flow, threads, caches, algorithms and change constraints.
 - [Development and maintenance](docs/DEVELOPMENT.en.md): debugging, adding formats/fields/views/API, release checks.
-- [Local API](docs/API.en.md): endpoints, parameters, response shapes and security boundaries.
 - [Contributing](CONTRIBUTING.en.md)
 - [Security](SECURITY.en.md)
 

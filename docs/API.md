@@ -140,7 +140,10 @@ curl -X POST -H "Authorization: Bearer $EXIF_STUDIO_TOKEN" \
       "container": null,
       "fps": null,
       "duration_secs": null,
-      "read_error": null
+      "read_error": null,
+      "selected": false,
+      "favorite": true,
+      "annotation": null
     }
   ]
 }
@@ -186,9 +189,9 @@ curl -G -H "Authorization: Bearer $EXIF_STUDIO_TOKEN" \
 
 ## 数据一致性
 
-UI 线程在扫描状态变化、条目追加或设置变化时标记 API 需要刷新，实际发布最多每秒一次。因此 API 读到的是一份只读快照：
+UI 线程在扫描状态变化、选中项变化、星标变动、条目追加或设置变化时标记 API 需要刷新，实际发布最多每秒一次；而注解通过共享 `AnnotationStore` 实时读写：
 
 - 扫描中可能看到部分文件；
-- 星标、筛选和当前选中状态不包含在 API 中；
+- `selected`、`favorite` 与当前选区（`/v1/selection`）会随快照同步更新，筛选条件本身不包含在 API 中；
 - 文件被外部修改后，下一次重新扫描才会更新元数据；
 - 启用 API 时，每次发布都会为所有已打开条目生成 `ApiFile`。在数万文件规模下这是可见的 CPU 成本，不需要时请关闭。

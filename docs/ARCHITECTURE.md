@@ -26,25 +26,28 @@ FolderTab ──► scan ──► entries（媒体条目）
 
 | 模块 | 职责 |
 | --- | --- |
-| `main.rs` | 命令行参数、窗口、wgpu 后端初始化 |
+| `main.rs` | 命令行参数、窗口、wgpu 后端初始化（Windows 默认 DX12 + LowPower，保留 `--vulkan`） |
 | `app/` | 模块化 UI 调度（`mod.rs`、`tab.rs`、`shell.rs`、`browse.rs`、`detail.rs`、`lightbox.rs`、`stats.rs`、`duplicates.rs`、`settings.rs`、`dialogs.rs`、`helpers.rs`） |
-| `map_picker.rs` | 免 Key 开源/Esri 瓦片引擎、黑金 LUT 着色、磁盘缓存、Nominatim 地名搜索与地图选点 UI |
+| `map_picker.rs` | 免 Key 开源/Esri 瓦片引擎、黑金 LUT 着色、磁盘缓存、Nominatim 搜索、地图选点与统计足迹地图 UI |
+| `frame_watermark.rs` | EXIF 画框水印（4 风格、9 套原创 SDF 徽章、自定义/私有商标、分辨率档位与明暗双水印） |
+| `annotations.rs` | 线程安全非破坏性选片/插件注解库（带写盘互斥锁与修订号校验） |
+| `i18n.rs` | 简体中文 / English 实时本地化映射 |
 | `model.rs` | `MediaEntry`、`ImageInfo`、`VideoInfo`、格式列表与格式化 |
 | `scan.rs` | 流式目录发现、并行元数据读取、扫描消息 |
 | `details.rs` | 详情线程，加载完整 EXIF 与可编辑字段 |
 | `exif_io.rs` | EXIF 读取、分组、缩略图提取、字段校验与写入 |
 | `video.rs` | MP4/MOV 家族容器解析，只读 |
 | `video_poster.rs` | 视频首帧：Windows Shell、macOS Quick Look、Linux ffmpeg |
-| `vision.rs` | SHA-256、32×32 pHash、128-bit H+V dHash、YCbCr 色彩网格、全分辨率 ROI 锐度与实时重聚类 |
-| `watermark.rs` | LSB 水印、PNG 副本、视觉索引与截图识别（复用 `vision::phash_32x32`） |
-| `stats.rs` | 统计聚合 |
+| `vision.rs` | SHA-256、32×32 pHash、128-bit H+V dHash、YCbCr 色彩网格、全分辨率 ROI 锐度、基础自动选片与实时重聚类 |
+| `watermark.rs` | v2 64×64 分块平铺 LSB 水印、3 通道瘦身 PNG 写入、20 锚点色彩无关视觉索引与二创识别 |
+| `stats.rs` | 多维统计与 GPS 足迹聚点聚合 |
 | `cache.rs` | 缩略图磁盘缓存、容量上限与 LRU |
 | `metacache.rs` | 文件元数据 JSON 缓存 |
 | `catalog.rs` | 星标持久化 |
-| `settings.rs` | 配置持久化与默认值 |
-| `api.rs` | 回环 HTTP 服务、Token 鉴权、只读查询 |
+| `settings.rs` | 分类设置持久化与默认值 |
+| `api.rs` | 回环双向插件 HTTP 服务（`lumina-plugin/1`）、常数时间 Token 鉴权与非破坏性注解回写 |
 | `platform.rs` | 配置目录、字体、系统回收站（`SHFileOperationW` / `gio trash` / `~/.Trash`）、文件管理器/播放器调用 |
-| `widgets.rs` | 浅/深双主题色板、根画布底纹、统一按钮组件、图表与动效 |
+| `widgets.rs` | 浅/深双主题色板、一次性缓存的 `128×80` 氛围渐变纹理、统一按钮组件、图表与动效 |
 
 ## 2. 线程模型
 
@@ -60,7 +63,8 @@ FolderTab ──► scan ──► entries（媒体条目）
 | 完整 EXIF 详情 | 1 个线程 | `DetailsResult` |
 | 视觉分析 | 1 个协调线程 + 4–16 个计算线程 | `VisionMsg::Progress/Finished/Failed` |
 | 水印写入/识别 | 每次操作 1 个临时线程 | `mpsc` 结果，对话框轮询 |
-| 本地 API | 1 个服务线程 | 共享 `ApiRegistry` |
+| EXIF 画框预览/导出 | 预览 1 线程；批量导出最多 16 并发线程 | `mpsc` 结果，同步入库视觉指纹 |
+| 本地插件 API | 1 个服务线程 | 共享 `ApiRegistry` 与 `AnnotationStore` |
 
 UI 线程只在 `ExifStudioApp::ui` 中轮询这些通道。扫描、解码、EXIF 写入和视觉分析不会在 UI 线程执行；少数工作仍留在 UI 线程，例如缓存命中查询、视觉报告重建、配置写盘和 API 快照生成。这些路径都使用有界数据或被节流，新增功能时不要把大文件 IO 放回 UI 线程。
 
@@ -73,7 +77,7 @@ exif-studio <目录或文件>
 exif-studio <目录> --stats
 ```
 
-Windows 上 wgpu 只启用 DX12/Vulkan，避免部分 Intel 驱动的 WGL 后端栈溢出。窗口最小尺寸为 1080×700。
+Windows 上默认锁定原生 `DX12` + `PresentMode::Fifo` + `desired_maximum_frame_latency = 2` 与 `LowPower` 电源偏好（保留 `--vulkan` 切换参数），规避 Intel Arc 等驱动的 WGL 栈溢出与 Vulkan/DWM 合成失步闪烁。窗口最小尺寸为 1080×700。
 
 `ExifStudioApp::ui` 每帧的顺序基本固定：
 

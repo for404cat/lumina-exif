@@ -26,25 +26,28 @@ Module responsibilities:
 
 | Module | Responsibility |
 | --- | --- |
-| `main.rs` | CLI arguments, window, wgpu backend setup |
+| `main.rs` | CLI arguments, window, wgpu backend setup (Windows defaults to DX12 + LowPower; `--vulkan` opt-in) |
 | `app/` | modular UI coordinator (`mod.rs`, `tab.rs`, `shell.rs`, `browse.rs`, `detail.rs`, `lightbox.rs`, `stats.rs`, `duplicates.rs`, `settings.rs`, `dialogs.rs`, `helpers.rs`) |
-| `map_picker.rs` | keyless open/Esri tile engine, golden-dark LUT, disk cache, Nominatim search and map UI |
+| `map_picker.rs` | keyless open/Esri tile engine, golden-dark LUT, disk cache, Nominatim search, map picker and footprint map UI |
+| `frame_watermark.rs` | EXIF frame watermark (4 styles, 9 original SDF badges, custom/private logos, resolution tiers & dual watermark) |
+| `annotations.rs` | thread-safe non-destructive cull/plugin annotation store (serialized saves + revision check) |
+| `i18n.rs` | live English / Simplified Chinese localization |
 | `model.rs` | `MediaEntry`, `ImageInfo`, `VideoInfo`, format lists and formatting |
 | `scan.rs` | streaming discovery, parallel metadata reads, scan messages |
 | `details.rs` | detail thread for full EXIF and editable fields |
 | `exif_io.rs` | EXIF reading, grouping, embedded thumbnails, validation and writing |
 | `video.rs` | read-only MP4/MOV-family container parser |
 | `video_poster.rs` | video posters: Windows Shell, macOS Quick Look, Linux ffmpeg |
-| `vision.rs` | SHA-256, 32×32 pHash, 128-bit H+V dHash, YCbCr color grid, full-res ROI sharpness and live reclustering |
-| `watermark.rs` | LSB watermark, PNG copy, visual index and screenshot matching (reuses `vision::phash_32x32`) |
-| `stats.rs` | aggregate statistics |
+| `vision.rs` | SHA-256, 32×32 pHash, 128-bit H+V dHash, YCbCr color grid, full-res ROI sharpness, basic auto-cull and live reclustering |
+| `watermark.rs` | v2 64×64 tiled LSB watermark, optimized 3-channel PNG output, 20-anchor color-invariant visual index and remix matching |
+| `stats.rs` | media analytics and GPS footprint cluster aggregation |
 | `cache.rs` | thumbnail disk cache, size limit and LRU |
 | `metacache.rs` | file metadata JSON cache |
 | `catalog.rs` | persistent ratings |
-| `settings.rs` | persisted settings and defaults |
-| `api.rs` | loopback HTTP server, token auth, read-only queries |
+| `settings.rs` | persisted categorized settings and defaults |
+| `api.rs` | loopback bidirectional plugin HTTP server (`lumina-plugin/1`), constant-time token auth and non-destructive annotations |
 | `platform.rs` | config directories, fonts, OS Recycle Bin/Trash (`SHFileOperationW` / `gio trash` / `~/.Trash`), external launchers |
-| `widgets.rs` | dual-theme palettes, ambient root canvas, unified buttons, charts and transitions |
+| `widgets.rs` | dual-theme palettes, cached `128×80` ambient gradient texture, unified buttons, charts and transitions |
 
 ## 2. Thread model
 
@@ -60,7 +63,8 @@ Module responsibilities:
 | Full EXIF details | 1 thread | `DetailsResult` |
 | Vision analysis | 1 coordinator + 4–16 compute workers | `VisionMsg::Progress/Finished/Failed` |
 | Watermark write/extract | one temporary thread per operation | `mpsc` result polled by the dialog |
-| Local API | 1 server thread | shared `ApiRegistry` |
+| EXIF frame preview/export | 1 preview thread; up to 16 parallel batch export workers | `mpsc` result; syncs visual fingerprints |
+| Local plugin API | 1 server thread | shared `ApiRegistry` and `AnnotationStore` |
 
 The UI thread polls these channels in `ExifStudioApp::ui`. Scanning, decoding, EXIF writing and visual analysis do not run on the UI thread. A few tasks still do: cache-hit lookups, rebuilding a cached vision report, writing settings, and generating the API snapshot. They operate on bounded data or are throttled. Do not move large file IO back into the UI thread.
 
@@ -73,7 +77,7 @@ exif-studio <folder-or-file>
 exif-studio <folder> --stats
 ```
 
-On Windows, wgpu enables only DX12/Vulkan to avoid a WGL backend stack overflow seen on some Intel drivers. The minimum window size is 1080×700.
+On Windows, wgpu defaults to native `DX12` + `PresentMode::Fifo` + `desired_maximum_frame_latency = 2` and `LowPower` preference (with `--vulkan` opt-in), avoiding WGL stack overflows and Intel Arc Vulkan/DWM swapchain desync flicker. The minimum window size is 1080×700.
 
 Each frame of `ExifStudioApp::ui` roughly follows this order:
 
