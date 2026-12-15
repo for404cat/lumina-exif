@@ -2,6 +2,14 @@ use std::collections::BTreeMap;
 
 use crate::model::{MediaEntry, MediaKind};
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpsCluster {
+    pub label: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub count: usize,
+}
+
 #[derive(Clone, Default)]
 pub struct Stats {
     pub images: usize,
@@ -20,7 +28,7 @@ pub struct Stats {
     pub months: [usize; 12],
     pub gps_count: usize,
     pub gps_points: Vec<(f64, f64)>,
-    pub gps_clusters: Vec<(String, usize)>,
+    pub gps_clusters: Vec<GpsCluster>,
     pub image_resolutions: BTreeMap<String, usize>,
     pub video_codecs: BTreeMap<String, usize>,
     pub video_resolutions: BTreeMap<String, usize>,
@@ -50,7 +58,8 @@ impl Stats {
             ..Default::default()
         };
         let mut gps_all: Vec<(f64, f64)> = Vec::new();
-        let mut cluster_counts: BTreeMap<String, usize> = BTreeMap::new();
+        // (lat_sum, lon_sum, count) 按 ~1km (0.01°) 栅格聚合成真实足迹点
+        let mut cluster_acc: BTreeMap<String, (f64, f64, usize)> = BTreeMap::new();
 
         for entry in entries {
             if entry.read_error.is_some() {
@@ -101,9 +110,12 @@ impl Stats {
                     if let Some((lat, lon)) = info.gps {
                         stats.gps_count += 1;
                         gps_all.push((lat, lon));
-                        *cluster_counts
+                        let acc = cluster_acc
                             .entry(format!("{lat:.2}, {lon:.2}"))
-                            .or_insert(0) += 1;
+                            .or_insert((0.0, 0.0, 0));
+                        acc.0 += lat;
+                        acc.1 += lon;
+                        acc.2 += 1;
                     }
                 }
                 MediaKind::Video => {
@@ -129,9 +141,12 @@ impl Stats {
                     if let Some((lat, lon)) = info.gps {
                         stats.gps_count += 1;
                         gps_all.push((lat, lon));
-                        *cluster_counts
+                        let acc = cluster_acc
                             .entry(format!("{lat:.2}, {lon:.2}"))
-                            .or_insert(0) += 1;
+                            .or_insert((0.0, 0.0, 0));
+                        acc.0 += lat;
+                        acc.1 += lon;
+                        acc.2 += 1;
                     }
                 }
             }
@@ -144,9 +159,17 @@ impl Stats {
             stats.gps_points = gps_all;
         }
 
-        let mut clusters: Vec<(String, usize)> = cluster_counts.into_iter().collect();
-        clusters.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        clusters.truncate(12);
+        let mut clusters: Vec<GpsCluster> = cluster_acc
+            .into_iter()
+            .map(|(label, (lat_sum, lon_sum, count))| GpsCluster {
+                label,
+                lat: lat_sum / count as f64,
+                lon: lon_sum / count as f64,
+                count,
+            })
+            .collect();
+        clusters.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
+        clusters.truncate(32);
         stats.gps_clusters = clusters;
 
         stats

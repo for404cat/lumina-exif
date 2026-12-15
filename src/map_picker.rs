@@ -220,6 +220,50 @@ impl MapViewState {
             self.zoom = z.clamp(MIN_ZOOM, MAX_ZOOM);
         }
     }
+
+    pub fn sync_theme(&mut self, theme: ThemeMode) {
+        if !self.style_user_chosen {
+            self.style = MapStyle::default_for(theme);
+        }
+    }
+
+    /// 按一组经纬度自动居中并计算合适的 Web Mercator 缩放等级，使所有足迹带舒适呼吸边距完整落入画布内。
+    pub fn fit_points(&mut self, points: &[(f64, f64)], viewport_w: f32, viewport_h: f32) {
+        if points.is_empty() {
+            return;
+        }
+        if points.len() == 1 {
+            let (lat, lon) = points[0];
+            self.center_lat = lat.clamp(-85.0, 85.0);
+            self.center_lon = normalize_lon(lon);
+            self.zoom = 11.0;
+            return;
+        }
+        // 在 zoom=0 基准世界坐标 [0, TILE_SIZE] 下求包围盒，精确处理纬度麦卡托非线性拉伸
+        let (mut min_x, mut max_x) = (f64::MAX, f64::MIN);
+        let (mut min_y, mut max_y) = (f64::MAX, f64::MIN);
+        for &(lat, lon) in points {
+            let (wx, wy) = lat_lon_to_world(lat, lon, 0.0);
+            min_x = min_x.min(wx);
+            max_x = max_x.max(wx);
+            min_y = min_y.min(wy);
+            max_y = max_y.max(wy);
+        }
+        let cx = (min_x + max_x) * 0.5;
+        let cy = (min_y + max_y) * 0.5;
+        let (clat, clon) = world_to_lat_lon(cx, cy, 0.0);
+        self.center_lat = clat;
+        self.center_lon = clon;
+
+        let span_x = (max_x - min_x).max(1e-6);
+        let span_y = (max_y - min_y).max(1e-6);
+        // 上下留出 HUD 工具条与气泡的呼吸空间
+        let usable_w = (viewport_w as f64 * 0.68).max(120.0);
+        let usable_h = (viewport_h as f64 * 0.56).max(90.0);
+        let zx = (usable_w / span_x).log2();
+        let zy = (usable_h / span_y).log2();
+        self.zoom = zx.min(zy).clamp(MIN_ZOOM, 12.5);
+    }
 }
 
 /// 全屏地图选点弹窗的目标回填位置。
@@ -1205,6 +1249,432 @@ pub fn render_map_canvas(
     }
 }
 
+/// 统计页「摄影足迹地图」：直接复用开源免 Key 瓦片引擎绘制所有 GPS 足迹聚点气泡，
+/// 支持滚轮缩放、拖拽平移、5 套样式切换、一键「全景」框选，以及点击气泡联动右侧列表。
+pub fn render_footprint_map(
+    ui: &mut Ui,
+    service: &mut MapService,
+    state: &mut MapViewState,
+    clusters: &[crate::stats::GpsCluster],
+    selected_idx: Option<usize>,
+    height: f32,
+) -> Option<usize> {
+    let p = widgets::palette(ui);
+    let width = ui.available_width().max(240.0);
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+
+    let mut zoom_delta_btn: f64 = 0.0;
+    let mut fit_all_clicked = false;
+
+    // 1. 滚轮缩放（消费滚动防止外层统计 ScrollArea 穿透）
+    if response.hovered() {
+        let scroll_y = ui.ctx().input_mut(|i| {
+            let y = i.smooth_scroll_delta.y;
+            if i.smooth_scroll_delta != Vec2::ZERO {
+                i.smooth_scroll_delta = Vec2::ZERO;
+            }
+            y
+        });
+        if scroll_y.abs() > 0.2 {
+            let old_zoom = state.zoom;
+            let new_zoom = (old_zoom + (scroll_y as f64) * 0.0065).clamp(MIN_ZOOM, MAX_ZOOM);
+            if (new_zoom - old_zoom).abs() > 1e-4 {
+                if let Some(pointer) = response.hover_pos() {
+                    let (cx, cy) = lat_lon_to_world(state.center_lat, state.center_lon, old_zoom);
+                    let dx = (pointer.x - rect.center().x) as f64;
+                    let dy = (pointer.y - rect.center().y) as f64;
+                    let (plat, plon) = world_to_lat_lon(cx + dx, cy + dy, old_zoom);
+                    let (nx, ny) = lat_lon_to_world(plat, plon, new_zoom);
+                    let (nlat, nlon) = world_to_lat_lon(nx - dx, ny - dy, new_zoom);
+                    state.center_lat = nlat;
+                    state.center_lon = nlon;
+                }
+                state.zoom = new_zoom;
+            }
+        }
+    }
+
+    // 2. 左键拖拽平移
+    if response.dragged_by(PointerButton::Primary) {
+        let delta = response.drag_delta();
+        if delta.length_sq() > 0.0 {
+            let (cx, cy) = lat_lon_to_world(state.center_lat, state.center_lon, state.zoom);
+            let (nlat, nlon) =
+                world_to_lat_lon(cx - delta.x as f64, cy - delta.y as f64, state.zoom);
+            state.center_lat = nlat;
+            state.center_lon = nlon;
+        }
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+
+    // 3. 底图背景 + 参考格网 + 开源瓦片
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, CornerRadius::same(10), state.style.bg_fill());
+
+    let grid_step = 44.0;
+    let grid_stroke = Stroke::new(0.8, state.style.grid_color());
+    let mut gx = rect.left() + grid_step;
+    while gx < rect.right() {
+        painter.line_segment(
+            [Pos2::new(gx, rect.top()), Pos2::new(gx, rect.bottom())],
+            grid_stroke,
+        );
+        gx += grid_step;
+    }
+    let mut gy = rect.top() + grid_step;
+    while gy < rect.bottom() {
+        painter.line_segment(
+            [Pos2::new(rect.left(), gy), Pos2::new(rect.right(), gy)],
+            grid_stroke,
+        );
+        gy += grid_step;
+    }
+
+    let tile_z = state.zoom.floor().clamp(MIN_ZOOM, MAX_ZOOM) as u8;
+    let zoom_scale = 2.0_f64.powf(state.zoom - tile_z as f64);
+    let draw_tile_size = (TILE_SIZE * zoom_scale) as f32;
+    let (center_wx, center_wy) =
+        lat_lon_to_world(state.center_lat, state.center_lon, tile_z as f64);
+    let top_left_wx = center_wx - (rect.width() as f64 * 0.5) / zoom_scale;
+    let top_left_wy = center_wy - (rect.height() as f64 * 0.5) / zoom_scale;
+    let bot_right_wx = center_wx + (rect.width() as f64 * 0.5) / zoom_scale;
+    let bot_right_wy = center_wy + (rect.height() as f64 * 0.5) / zoom_scale;
+
+    let max_tiles = 1_i64 << tile_z;
+    let tx_min = (top_left_wx / TILE_SIZE).floor() as i64;
+    let tx_max = (bot_right_wx / TILE_SIZE).floor() as i64;
+    let ty_min = ((top_left_wy / TILE_SIZE).floor() as i64).clamp(0, max_tiles - 1);
+    let ty_max = ((bot_right_wy / TILE_SIZE).floor() as i64).clamp(0, max_tiles - 1);
+
+    let mut missing_tiles = 0usize;
+    for ty in ty_min..=ty_max {
+        for tx in tx_min..=tx_max {
+            let wrapped_x = tx.rem_euclid(max_tiles) as u32;
+            let key = TileKey {
+                style: state.style,
+                z: tile_z,
+                x: wrapped_x,
+                y: ty as u32,
+            };
+            let screen_x =
+                rect.left() + ((tx as f64 * TILE_SIZE - top_left_wx) * zoom_scale) as f32;
+            let screen_y = rect.top() + ((ty as f64 * TILE_SIZE - top_left_wy) * zoom_scale) as f32;
+            let tile_rect = Rect::from_min_size(
+                Pos2::new(screen_x.floor(), screen_y.floor()),
+                Vec2::splat(draw_tile_size.ceil() + 0.5),
+            );
+            if let Some(tex) = service.get_texture(key) {
+                painter.image(
+                    tex.id(),
+                    tile_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                missing_tiles += 1;
+            }
+        }
+    }
+
+    // 4. 绘制全部足迹聚点气泡（先画非选中点，再画选中/悬停点保证高亮在顶层）
+    let (cwx, cwy) = lat_lon_to_world(state.center_lat, state.center_lon, state.zoom);
+    let pointer = response.hover_pos();
+    let mut hovered_cluster: Option<(usize, Pos2)> = None;
+    let mut screen_pts: Vec<(usize, Pos2, f32)> = Vec::with_capacity(clusters.len());
+    for (idx, cluster) in clusters.iter().enumerate() {
+        let (mwx, mwy) = lat_lon_to_world(cluster.lat, cluster.lon, state.zoom);
+        let sx = rect.center().x + (mwx - cwx) as f32;
+        let sy = rect.center().y + (mwy - cwy) as f32;
+        let pos = Pos2::new(sx, sy);
+        let radius = (8.5 + (cluster.count as f32).ln_1p() * 3.0).clamp(8.5, 16.5);
+        if rect.expand(24.0).contains(pos) {
+            if let Some(pt) = pointer
+                && pt.distance(pos) <= radius + 6.0
+            {
+                hovered_cluster = Some((idx, pos));
+            }
+            screen_pts.push((idx, pos, radius));
+        }
+    }
+
+    for &(idx, pos, radius) in &screen_pts {
+        let is_selected = selected_idx == Some(idx);
+        let is_hovered = hovered_cluster.map(|(h, _)| h) == Some(idx);
+        let halo_col = if is_selected || is_hovered {
+            p.amber
+        } else {
+            p.teal
+        };
+        let core_col = if is_selected || is_hovered {
+            p.amber
+        } else {
+            p.ice
+        };
+        painter.circle_filled(
+            pos,
+            radius + if is_selected || is_hovered { 8.0 } else { 5.0 },
+            widgets::color_soft(halo_col, if is_selected || is_hovered { 68 } else { 44 }),
+        );
+        painter.circle_filled(pos, radius, core_col);
+        painter.circle_stroke(
+            pos,
+            radius,
+            Stroke::new(
+                if is_selected || is_hovered { 2.0 } else { 1.4 },
+                Color32::from_rgba_unmultiplied(255, 255, 255, 230),
+            ),
+        );
+        let count_text = if clusters[idx].count > 999 {
+            "999+".to_string()
+        } else {
+            clusters[idx].count.to_string()
+        };
+        painter.text(
+            pos,
+            Align2::CENTER_CENTER,
+            count_text,
+            FontId::monospace(if radius >= 12.0 { 10.0 } else { 9.0 }),
+            Color32::from_rgb(16, 20, 28),
+        );
+    }
+
+    // 5. 悬浮 HUD 控件（左上 5 样式切换 + 右上「全景 / + / -」）
+    let mut overlay_rects: Vec<Rect> = Vec::new();
+    let dark_map = matches!(
+        state.style,
+        MapStyle::GoldenDark | MapStyle::ArcGisDark | MapStyle::ArcGisImagery
+    );
+    let hud_bg = if dark_map {
+        Color32::from_rgba_unmultiplied(15, 19, 29, 208)
+    } else {
+        Color32::from_rgba_unmultiplied(249, 251, 255, 224)
+    };
+    let hud_fg = if dark_map {
+        Color32::from_rgb(232, 238, 248)
+    } else {
+        Color32::from_rgb(28, 35, 50)
+    };
+    let hud_border = if dark_map {
+        Color32::from_rgba_unmultiplied(158, 125, 96, 90)
+    } else {
+        Color32::from_rgba_unmultiplied(104, 122, 156, 100)
+    };
+
+    let top_left_rect = Rect::from_min_size(
+        rect.left_top() + Vec2::new(10.0, 10.0),
+        Vec2::new(if i18n::is_en() { 320.0 } else { 256.0 }, 28.0),
+    );
+    let mut style_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(top_left_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let style_frame = Frame::new()
+        .fill(hud_bg)
+        .stroke(Stroke::new(1.0, hud_border))
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(4, 3))
+        .show(&mut style_ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for style in MapStyle::ALL {
+                let selected = state.style == style;
+                let resp = ui.add(
+                    egui::Button::new(RichText::new(style.label()).size(11.0).color(if selected {
+                        if dark_map { p.amber } else { p.ice }
+                    } else {
+                        hud_fg
+                    }))
+                    .fill(if selected {
+                        widgets::color_soft(if dark_map { p.amber } else { p.ice }, 34)
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(6)
+                    .min_size(Vec2::new(36.0, 22.0)),
+                );
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.on_hover_text(style.tooltip()).clicked() {
+                    state.style = style;
+                    state.style_user_chosen = true;
+                }
+            }
+        });
+    overlay_rects.push(style_frame.response.rect);
+
+    let right_bar_w = if i18n::is_en() { 118.0 } else { 110.0 };
+    let top_right_rect = Rect::from_min_size(
+        Pos2::new(rect.right() - right_bar_w - 10.0, rect.top() + 10.0),
+        Vec2::new(right_bar_w, 28.0),
+    );
+    let mut ctrl_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(top_right_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    let ctrl_frame = Frame::new()
+        .fill(hud_bg)
+        .stroke(Stroke::new(1.0, hud_border))
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(4, 3))
+        .show(&mut ctrl_ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let fit_btn = ui.add(
+                egui::Button::new(
+                    RichText::new(i18n::tr("全景", "Fit"))
+                        .size(11.0)
+                        .color(p.ice),
+                )
+                .fill(widgets::color_soft(p.ice, 26))
+                .stroke(Stroke::NONE)
+                .corner_radius(6)
+                .min_size(Vec2::new(40.0, 22.0)),
+            );
+            if fit_btn.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if fit_btn
+                .on_hover_text(i18n::tr(
+                    "重置视野以框住全部拍摄足迹",
+                    "Reset view to fit all footprints",
+                ))
+                .clicked()
+            {
+                fit_all_clicked = true;
+            }
+            let z_in = ui.add(
+                egui::Button::new(RichText::new("+").size(13.0).strong().color(hud_fg))
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(6)
+                    .min_size(Vec2::new(24.0, 22.0)),
+            );
+            if z_in.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if z_in.clicked() {
+                zoom_delta_btn += 1.0;
+            }
+            let z_out = ui.add(
+                egui::Button::new(RichText::new("−").size(13.0).strong().color(hud_fg))
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(6)
+                    .min_size(Vec2::new(24.0, 22.0)),
+            );
+            if z_out.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if z_out.clicked() {
+                zoom_delta_btn -= 1.0;
+            }
+        });
+    overlay_rects.push(ctrl_frame.response.rect);
+
+    if zoom_delta_btn.abs() > 0.0 {
+        state.zoom = (state.zoom + zoom_delta_btn).clamp(MIN_ZOOM, MAX_ZOOM);
+    }
+    if fit_all_clicked {
+        let pts: Vec<(f64, f64)> = clusters.iter().map(|c| (c.lat, c.lon)).collect();
+        state.fit_points(&pts, rect.width(), rect.height());
+    }
+
+    // 悬停气泡时绘制精美浮卡并切换手型光标
+    let mut clicked_cluster = None;
+    let pointer_on_overlay =
+        pointer.is_some_and(|pos| overlay_rects.iter().any(|r| r.contains(pos)));
+    if !pointer_on_overlay && let Some((idx, pos)) = hovered_cluster {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        let c = &clusters[idx];
+        let tip = if i18n::is_en() {
+            format!("{}  ·  {} file(s)", c.label, c.count)
+        } else {
+            format!("{}  ·  {} 个文件", c.label, c.count)
+        };
+        let tip_w = (tip.len() as f32 * 6.8 + 18.0).clamp(110.0, 220.0);
+        let tip_x = (pos.x - tip_w * 0.5).clamp(rect.left() + 8.0, rect.right() - tip_w - 8.0);
+        let tip_y = if pos.y - 36.0 > rect.top() + 42.0 {
+            pos.y - 38.0
+        } else {
+            pos.y + 18.0
+        };
+        let tip_rect = Rect::from_min_size(Pos2::new(tip_x, tip_y), Vec2::new(tip_w, 24.0));
+        painter.rect_filled(tip_rect, 6, hud_bg);
+        painter.rect_stroke(tip_rect, 6, Stroke::new(1.0, p.amber), StrokeKind::Inside);
+        painter.text(
+            tip_rect.center(),
+            Align2::CENTER_CENTER,
+            tip,
+            FontId::monospace(10.5),
+            hud_fg,
+        );
+        if response.clicked() {
+            clicked_cluster = Some(idx);
+        }
+    }
+
+    // 6. 底部状态条
+    let footer_left = if missing_tiles > 0 && service.has_inflight() {
+        i18n::tr("正在加载开源地图瓦片…", "Loading open map tiles…").to_string()
+    } else if let Some(err) = &service.last_network_error {
+        format!(
+            "{}{}",
+            i18n::tr("离线底图模式：", "Offline mode: "),
+            widgets::truncate(err, 28)
+        )
+    } else if i18n::is_en() {
+        format!(
+            "{} footprint cluster(s)  ·  Z{:.0}  ·  Drag / Scroll",
+            clusters.len(),
+            state.zoom
+        )
+    } else {
+        format!(
+            "共 {} 处拍摄足迹  ·  Z{:.0}  ·  拖拽平移 / 滚轮缩放",
+            clusters.len(),
+            state.zoom
+        )
+    };
+    let pill_h = 22.0;
+    let footer_bg = Rect::from_min_max(
+        Pos2::new(rect.left() + 8.0, rect.bottom() - pill_h - 8.0),
+        Pos2::new(rect.right() - 8.0, rect.bottom() - 8.0),
+    );
+    painter.rect_filled(footer_bg, 6, hud_bg);
+    painter.rect_stroke(
+        footer_bg,
+        6,
+        Stroke::new(0.8, hud_border),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        Pos2::new(footer_bg.left() + 8.0, footer_bg.center().y),
+        Align2::LEFT_CENTER,
+        footer_left,
+        FontId::monospace(10.0),
+        hud_fg,
+    );
+    painter.text(
+        Pos2::new(footer_bg.right() - 8.0, footer_bg.center().y),
+        Align2::RIGHT_CENTER,
+        "© OSM · Esri",
+        FontId::proportional(9.5),
+        widgets::color_soft(hud_fg, 155),
+    );
+
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0, p.border_strong),
+        StrokeKind::Inside,
+    );
+
+    clicked_cluster
+}
+
 pub enum MapModalAction {
     None,
     Confirm(f64, f64),
@@ -1569,5 +2039,32 @@ mod tests {
             "LIVE_EXIF_OK: make={} model={} lens={} focal={}mm gps=({:.6}, {:.6})",
             after.make, after.model, after.lens_model, after.focal_length, lat, lon
         );
+    }
+
+    #[test]
+    fn fit_points_frames_multiple_cities_with_margin() {
+        let mut state = MapViewState::default();
+        // 青岛 + 那曲 跨度约 28° 经度、4° 纬度
+        state.fit_points(&[(36.09, 120.41), (32.13, 92.02)], 600.0, 276.0);
+        assert!(
+            state.center_lat > 33.0 && state.center_lat < 35.5,
+            "center_lat={}",
+            state.center_lat
+        );
+        assert!(
+            state.center_lon > 104.0 && state.center_lon < 108.0,
+            "center_lon={}",
+            state.center_lon
+        );
+        assert!(
+            state.zoom >= 3.0 && state.zoom <= 6.5,
+            "unexpected zoom={}",
+            state.zoom
+        );
+
+        let mut single = MapViewState::default();
+        single.fit_points(&[(36.09, 120.41)], 600.0, 276.0);
+        assert!((single.center_lat - 36.09).abs() < 1e-4);
+        assert!((single.zoom - 11.0).abs() < 1e-4);
     }
 }

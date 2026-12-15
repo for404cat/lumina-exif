@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
 
-use eframe::egui::{Align, Frame, Layout, Margin, RichText, ScrollArea, Stroke, Ui};
+use eframe::egui::{
+    self, Align, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
+};
 
 use crate::i18n;
+use crate::map_picker::{self, MapService, MapViewState};
 use crate::model::{MediaEntry, format_bytes, format_duration, trim_float};
-use crate::stats::{self, Stats};
+use crate::settings::ThemeMode;
+use crate::stats::{self, GpsCluster, Stats};
 use crate::widgets;
 
 use super::helpers::{export_manifest_csv, export_manifest_json};
@@ -19,12 +23,18 @@ impl ExifStudioApp {
         }
         let mut export_csv = false;
         let mut export_json = false;
+        let theme = self.settings.theme;
         if let Some(stats) = tab.stats.as_ref() {
             show_stats_view(
                 ui,
                 stats,
                 tab.id,
                 tab.scanning,
+                theme,
+                &mut self.map_service,
+                &mut tab.stats_map,
+                &mut tab.stats_map_sig,
+                &mut tab.stats_map_selected,
                 &mut export_csv,
                 &mut export_json,
             );
@@ -62,11 +72,17 @@ impl ExifStudioApp {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_stats_view(
     ui: &mut Ui,
     stats: &Stats,
     tab_id: u64,
     scanning: bool,
+    theme: ThemeMode,
+    map_service: &mut MapService,
+    stats_map: &mut MapViewState,
+    stats_map_sig: &mut u64,
+    stats_map_selected: &mut Option<usize>,
     export_csv: &mut bool,
     export_json: &mut bool,
 ) {
@@ -228,14 +244,14 @@ fn show_stats_view(
 
             ui.add_space(14.0);
 
-            // 中部核心时间分布（左：年份柱图  右：月份柱图；柱宽严格克制 <= 36px）
+            // 中部核心时间分布（左：年份分布  右：月份柱图；单/双年份用清晰横向比例条，跨多年用柱状图）
             ui.columns(2, |columns| {
                 stats_card(
                     &mut columns[0],
                     i18n::tr("拍摄年份分布", "Shots by Year"),
                     i18n::tr("按 EXIF 拍摄时间", "By EXIF Date Taken"),
                     |ui| {
-                        widgets::years_chart(ui, &stats.years, p.amber);
+                        render_years_adaptive(ui, &stats.years, p.amber);
                     },
                 );
                 stats_card(
@@ -298,31 +314,33 @@ fn show_stats_view(
 
             ui.add_space(14.0);
 
-            // 地理分布
+            // 地理足迹分布（直接接入开源地图引擎，展示真实底图与可点击足迹聚点）
             stats_card(
                 ui,
-                i18n::tr("地理位置分布", "GPS Locations"),
+                i18n::tr("地理位置分布", "GPS Footprints"),
                 &if i18n::is_en() {
-                    format!("{} geotagged files", stats.gps_count)
+                    format!(
+                        "{} geotagged · {} cluster(s)",
+                        stats.gps_count,
+                        stats.gps_clusters.len()
+                    )
                 } else {
-                    format!("{} 个文件带坐标", stats.gps_count)
+                    format!(
+                        "{} 个文件带坐标 · {} 处拍摄足迹",
+                        stats.gps_count,
+                        stats.gps_clusters.len()
+                    )
                 },
                 |ui| {
-                    if stats.gps_points.is_empty() {
-                        widgets::gps_scatter(ui, &stats.gps_points);
-                    } else {
-                        ui.columns(2, |columns| {
-                            widgets::gps_scatter(&mut columns[0], &stats.gps_points);
-                            if stats.gps_clusters.is_empty() {
-                                widgets::empty_hint(
-                                    &mut columns[1],
-                                    i18n::tr("暂无位置聚类", "No location clusters"),
-                                );
-                            } else {
-                                widgets::bar_rows(&mut columns[1], &stats.gps_clusters, p.teal);
-                            }
-                        });
-                    }
+                    gps_footprint_section(
+                        ui,
+                        stats,
+                        theme,
+                        map_service,
+                        stats_map,
+                        stats_map_sig,
+                        stats_map_selected,
+                    );
                 },
             );
 
@@ -423,6 +441,224 @@ fn exposure_section(ui: &mut Ui, stats: &Stats) {
     });
 }
 
+fn render_years_adaptive(ui: &mut Ui, years: &BTreeMap<i32, usize>, color: egui::Color32) {
+    if years.is_empty() {
+        widgets::empty_hint(ui, i18n::tr("暂无拍摄年份数据", "No capture year data"));
+        return;
+    }
+    // 只有 1–2 个年份时改用紧凑横向进度条，避免在画布中央竖起一根孤单的抽象柱子
+    if years.len() <= 2 {
+        let rows: Vec<(String, usize)> = years
+            .iter()
+            .rev()
+            .map(|(y, c)| {
+                let label = if i18n::is_en() {
+                    y.to_string()
+                } else {
+                    format!("{y} 年")
+                };
+                (label, *c)
+            })
+            .collect();
+        widgets::bar_rows(ui, &rows, color);
+    } else {
+        widgets::years_chart(ui, years, color);
+    }
+}
+
+fn gps_clusters_signature(clusters: &[GpsCluster]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for c in clusters {
+        h ^= c.count as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        h ^= c.lat.to_bits();
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        h ^= c.lon.to_bits();
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn gps_footprint_section(
+    ui: &mut Ui,
+    stats: &Stats,
+    theme: ThemeMode,
+    map_service: &mut MapService,
+    stats_map: &mut MapViewState,
+    stats_map_sig: &mut u64,
+    stats_map_selected: &mut Option<usize>,
+) {
+    if stats.gps_clusters.is_empty() {
+        widgets::empty_hint(
+            ui,
+            i18n::tr(
+                "这些文件中没有 GPS 位置信息",
+                "No GPS coordinates in this folder",
+            ),
+        );
+        return;
+    }
+
+    let p = widgets::palette(ui);
+    stats_map.sync_theme(theme);
+
+    let total_w = ui.available_width().max(480.0);
+    let gap = 14.0;
+    let map_w = (total_w * 0.62).clamp(320.0, total_w - 220.0);
+    let list_w = (total_w - map_w - gap).max(200.0);
+    let map_h = 276.0;
+
+    let sig = gps_clusters_signature(&stats.gps_clusters);
+    if *stats_map_sig != sig {
+        let pts: Vec<(f64, f64)> = stats.gps_clusters.iter().map(|c| (c.lat, c.lon)).collect();
+        stats_map.fit_points(&pts, map_w, map_h);
+        *stats_map_sig = sig;
+        *stats_map_selected = None;
+    }
+    if stats_map_selected.is_some_and(|i| i >= stats.gps_clusters.len()) {
+        *stats_map_selected = None;
+    }
+
+    let total_gps = stats.gps_count.max(1);
+    let max_cluster = stats
+        .gps_clusters
+        .iter()
+        .map(|c| c.count)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+
+        // 左栏：开源互动摄影足迹地图
+        ui.allocate_ui_with_layout(
+            Vec2::new(map_w, map_h),
+            Layout::top_down(Align::Min),
+            |ui| {
+                if let Some(clicked_idx) = map_picker::render_footprint_map(
+                    ui,
+                    map_service,
+                    stats_map,
+                    &stats.gps_clusters,
+                    *stats_map_selected,
+                    map_h,
+                ) {
+                    *stats_map_selected = Some(clicked_idx);
+                    if let Some(c) = stats.gps_clusters.get(clicked_idx) {
+                        let target_zoom = stats_map.zoom.max(10.5);
+                        stats_map.jump_to(c.lat, c.lon, Some(target_zoom));
+                    }
+                }
+            },
+        );
+
+        ui.add_space(gap);
+
+        // 右栏：可点击足迹聚点排行（点击即在左侧地图中飞跃定位）
+        ui.allocate_ui_with_layout(
+            Vec2::new(list_w, map_h),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(i18n::tr("拍摄聚点", "Footprint Clusters"))
+                            .size(11.5)
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(i18n::tr("点击定位", "Click to locate"))
+                                .size(10.0)
+                                .color(p.coffee),
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+                ScrollArea::vertical()
+                    .id_salt("stats-gps-clusters")
+                    .max_height(map_h - 24.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (idx, cluster) in stats.gps_clusters.iter().enumerate() {
+                            let selected = *stats_map_selected == Some(idx);
+                            let pct =
+                                (cluster.count as f64 * 100.0 / total_gps as f64).round() as usize;
+                            let frac = cluster.count as f32 / max_cluster as f32;
+                            let row_w = ui.available_width();
+                            let (row_rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(row_w, 38.0), Sense::click());
+                            let hovered = resp.hovered();
+                            if hovered {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let bg = if selected {
+                                widgets::color_soft(p.amber, if p.dark { 34 } else { 26 })
+                            } else if hovered {
+                                p.surface_hover
+                            } else {
+                                p.surface_soft
+                            };
+                            let border = if selected {
+                                p.amber
+                            } else if hovered {
+                                p.border_strong
+                            } else {
+                                p.border
+                            };
+                            ui.painter().rect_filled(row_rect, 7, bg);
+                            ui.painter().rect_stroke(
+                                row_rect,
+                                7,
+                                Stroke::new(1.0, border),
+                                StrokeKind::Inside,
+                            );
+
+                            let top_y = row_rect.top() + 12.0;
+                            ui.painter().text(
+                                egui::pos2(row_rect.left() + 10.0, top_y),
+                                egui::Align2::LEFT_CENTER,
+                                &cluster.label,
+                                egui::FontId::monospace(11.0),
+                                if selected { p.amber } else { p.text },
+                            );
+                            ui.painter().text(
+                                egui::pos2(row_rect.right() - 10.0, top_y),
+                                egui::Align2::RIGHT_CENTER,
+                                format!("{} · {pct}%", cluster.count),
+                                egui::FontId::monospace(10.5),
+                                p.muted,
+                            );
+
+                            let bar_rect = egui::Rect::from_min_max(
+                                egui::pos2(row_rect.left() + 10.0, row_rect.bottom() - 10.0),
+                                egui::pos2(row_rect.right() - 10.0, row_rect.bottom() - 5.0),
+                            );
+                            ui.painter().rect_filled(bar_rect, 3, p.border);
+                            let fill_w = (bar_rect.width() * frac).max(6.0);
+                            let fill_rect = egui::Rect::from_min_size(
+                                bar_rect.min,
+                                Vec2::new(fill_w, bar_rect.height()),
+                            );
+                            ui.painter().rect_filled(
+                                fill_rect,
+                                3,
+                                if selected { p.amber } else { p.teal },
+                            );
+
+                            if resp.clicked() {
+                                *stats_map_selected = Some(idx);
+                                stats_map.jump_to(cluster.lat, cluster.lon, Some(11.5));
+                            }
+                            ui.add_space(5.0);
+                        }
+                    });
+            },
+        );
+    });
+}
+
 fn video_stats_section(ui: &mut Ui, stats: &Stats) {
     let p = widgets::palette(ui);
     ui.horizontal(|ui| {
@@ -446,10 +682,13 @@ fn video_stats_section(ui: &mut Ui, stats: &Stats) {
         );
     });
     ui.add_space(10.0);
+    let has_makes = !stats.video_makes.is_empty();
+    let has_years = !stats.video_years.is_empty();
     ui.columns(2, |columns| {
         columns[0].label(
             RichText::new(i18n::tr("视频编码", "Video Codecs"))
                 .size(11.5)
+                .strong()
                 .color(p.coffee),
         );
         columns[0].add_space(4.0);
@@ -458,22 +697,39 @@ fn video_stats_section(ui: &mut Ui, stats: &Stats) {
             &stats::sorted_counts(&stats.video_codecs, 8),
             p.ice,
         );
-        columns[0].add_space(10.0);
-        columns[0].label(
-            RichText::new(i18n::tr("拍摄设备", "Devices"))
-                .size(11.5)
-                .color(p.coffee),
-        );
-        columns[0].add_space(4.0);
-        widgets::bar_rows(
-            &mut columns[0],
-            &stats::sorted_counts(&stats.video_makes, 6),
-            p.green,
-        );
+
+        if has_years {
+            columns[0].add_space(12.0);
+            columns[0].label(
+                RichText::new(i18n::tr("视频拍摄年份", "Video Capture Years"))
+                    .size(11.5)
+                    .strong()
+                    .color(p.coffee),
+            );
+            columns[0].add_space(4.0);
+            render_years_adaptive(&mut columns[0], &stats.video_years, p.teal);
+        }
+
+        if has_makes {
+            columns[0].add_space(12.0);
+            columns[0].label(
+                RichText::new(i18n::tr("拍摄设备", "Video Devices"))
+                    .size(11.5)
+                    .strong()
+                    .color(p.coffee),
+            );
+            columns[0].add_space(4.0);
+            widgets::bar_rows(
+                &mut columns[0],
+                &stats::sorted_counts(&stats.video_makes, 6),
+                p.green,
+            );
+        }
 
         columns[1].label(
             RichText::new(i18n::tr("视频分辨率", "Video Resolutions"))
                 .size(11.5)
+                .strong()
                 .color(p.coffee),
         );
         columns[1].add_space(4.0);
@@ -482,10 +738,6 @@ fn video_stats_section(ui: &mut Ui, stats: &Stats) {
             &stats::sorted_counts(&stats.video_resolutions, 8),
             p.amber,
         );
-        if !stats.video_years.is_empty() {
-            columns[1].add_space(10.0);
-            widgets::years_chart(&mut columns[1], &stats.video_years, p.teal);
-        }
     });
 }
 
