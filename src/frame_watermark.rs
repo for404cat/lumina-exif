@@ -201,18 +201,52 @@ pub struct FrameExportOutcome {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParodyBadge {
-    /// 红点双环光圈致敬标（匹配 Leica / Xiaomi）
+    /// 绯红光圈红点标（匹配 Leica / Xiaomi）
     RedDotOptik,
-    /// 暖珀棱镜方章（匹配 Sony）
+    /// 暖橙 α 曲线方章（匹配 Sony）
     AmberAlpha,
-    /// 绯红双弧光圈（匹配 Canon / Panasonic / Lumix）
-    CrimsonArc,
-    /// 明黄五棱镜切角（匹配 Nikon / Hasselblad）
-    PrismYellow,
-    /// 胶片齿孔窗格（匹配 Fujifilm / Ricoh / Olympus）
-    FilmSprocket,
+    /// 绯红红圈光学 C 标（匹配 Canon）
+    CanonRedRing,
+    /// 曜黑钢蓝 L 标（匹配 Panasonic / Lumix）
+    LumixSteel,
+    /// 明黄斜光 N 棱镜标（匹配 Nikon）
+    NikonPrism,
+    /// 翠绿胶片齿孔 F 标（匹配 Fujifilm）
+    FujiFilm,
+    /// 极简北欧中画幅 H 标（匹配 Hasselblad）
+    HasselFrame,
+    /// 街拍旁轴取景框标（匹配 Ricoh / Pentax / OM System / Olympus / Sigma）
+    CompactFinder,
     /// 白露双瞳自家标（默认）
     LuminaDual,
+}
+
+impl ParodyBadge {
+    pub const ALL: [Self; 9] = [
+        Self::RedDotOptik,
+        Self::AmberAlpha,
+        Self::CanonRedRing,
+        Self::LumixSteel,
+        Self::NikonPrism,
+        Self::FujiFilm,
+        Self::HasselFrame,
+        Self::CompactFinder,
+        Self::LuminaDual,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RedDotOptik => i18n::tr("红点光学徽章", "Red-Dot Optik Emblem"),
+            Self::AmberAlpha => i18n::tr("暖橙 α 徽章", "Amber Alpha Emblem"),
+            Self::CanonRedRing => i18n::tr("红圈 C 徽章", "Crimson C-Ring Emblem"),
+            Self::LumixSteel => i18n::tr("曜黑 L 徽章", "Obsidian L Emblem"),
+            Self::NikonPrism => i18n::tr("明黄棱镜 N 徽章", "Prism Yellow N Emblem"),
+            Self::FujiFilm => i18n::tr("胶片齿孔 F 徽章", "Film Sprocket F Emblem"),
+            Self::HasselFrame => i18n::tr("中画幅 H 徽章", "Medium-Format H Emblem"),
+            Self::CompactFinder => i18n::tr("旁轴取景徽章", "Rangefinder Emblem"),
+            Self::LuminaDual => i18n::tr("白露双瞳徽章", "Lumina Dual-Iris Emblem"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -220,6 +254,55 @@ pub enum ResolvedLogo {
     CustomImage(PathBuf),
     Parody(ParodyBadge),
     None,
+}
+
+/// 从 EXIF `make` / `model` 中提取规范化相机品牌名（剥离后续机身型号，如 `"SONY ZV-E10M2"` → `"SONY"`）。
+pub fn detected_brand_keyword(make: &str, model: &str) -> Option<String> {
+    let haystack = format!("{make} {model}").to_ascii_lowercase();
+    let known: &[(&[&str], &str)] = &[
+        (&["hasselblad"], "Hasselblad"),
+        (&["leica"], "Leica"),
+        (&["xiaomi", "redmi"], "Xiaomi"),
+        (&["sony", "ilce-", "ilme-", "zv-", "dsc-"], "SONY"),
+        (&["canon", "eos "], "Canon"),
+        (&["panasonic", "lumix", "dc-s", "dc-g", "dmc-"], "Panasonic"),
+        (&["nikon"], "Nikon"),
+        (&["fujifilm", "fuji"], "FUJIFILM"),
+        (&["om digital", "om system", "olympus"], "OM System"),
+        (&["ricoh", "pentax"], "RICOH"),
+        (&["sigma"], "SIGMA"),
+        (&["apple", "iphone"], "Apple"),
+        (&["huawei"], "HUAWEI"),
+        (&["vivo"], "vivo"),
+        (&["oppo", "oneplus"], "OPPO"),
+        (&["dji"], "DJI"),
+        (&["gopro"], "GoPro"),
+        (&["insta360"], "Insta360"),
+        (&["samsung"], "Samsung"),
+        (&["google", "pixel"], "Google"),
+    ];
+    for (patterns, canonical) in known {
+        if patterns.iter().any(|pat| haystack.contains(pat)) {
+            return Some((*canonical).to_string());
+        }
+    }
+
+    // 未命中常见表时，仅从 EXIF Make 取首个干净的品牌词（去掉 Corp/Inc 等公司后缀）
+    let make_trimmed = make.trim();
+    if make_trimmed.is_empty() {
+        return None;
+    }
+    let first_token = make_trimmed
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '/' || c == '_')
+        .find(|tok| {
+            let low = tok.to_ascii_lowercase();
+            !low.is_empty()
+                && !matches!(
+                    low.as_str(),
+                    "corp" | "corp." | "corporation" | "co." | "ltd" | "ltd." | "inc" | "inc."
+                )
+        })?;
+    Some(first_token.to_string())
 }
 
 /// 严格执行三级优先级：
@@ -250,23 +333,41 @@ pub fn resolve_logo(logo: &FrameLogoSettings, make: &str, model: &str) -> Resolv
 }
 
 pub fn parody_badge_for_brand(haystack_lower: &str) -> ParodyBadge {
-    if haystack_lower.contains("leica") || haystack_lower.contains("xiaomi") {
+    if haystack_lower.contains("hasselblad") {
+        ParodyBadge::HasselFrame
+    } else if haystack_lower.contains("leica")
+        || haystack_lower.contains("xiaomi")
+        || haystack_lower.contains("redmi")
+    {
         ParodyBadge::RedDotOptik
-    } else if haystack_lower.contains("sony") {
+    } else if haystack_lower.contains("sony")
+        || haystack_lower.contains("ilce-")
+        || haystack_lower.contains("ilme-")
+        || haystack_lower.contains("zv-")
+        || haystack_lower.contains("dsc-")
+    {
         ParodyBadge::AmberAlpha
-    } else if haystack_lower.contains("canon")
-        || haystack_lower.contains("panasonic")
+    } else if haystack_lower.contains("canon") || haystack_lower.contains("eos ") {
+        ParodyBadge::CanonRedRing
+    } else if haystack_lower.contains("panasonic")
         || haystack_lower.contains("lumix")
+        || haystack_lower.contains("dc-s")
+        || haystack_lower.contains("dc-g")
+        || haystack_lower.contains("dmc-")
     {
-        ParodyBadge::CrimsonArc
-    } else if haystack_lower.contains("nikon") || haystack_lower.contains("hasselblad") {
-        ParodyBadge::PrismYellow
-    } else if haystack_lower.contains("fuji")
-        || haystack_lower.contains("ricoh")
+        ParodyBadge::LumixSteel
+    } else if haystack_lower.contains("nikon") {
+        ParodyBadge::NikonPrism
+    } else if haystack_lower.contains("fuji") {
+        ParodyBadge::FujiFilm
+    } else if haystack_lower.contains("ricoh")
+        || haystack_lower.contains("pentax")
         || haystack_lower.contains("olympus")
-        || haystack_lower.contains("om ")
+        || haystack_lower.contains("om digital")
+        || haystack_lower.contains("om system")
+        || haystack_lower.contains("sigma")
     {
-        ParodyBadge::FilmSprocket
+        ParodyBadge::CompactFinder
     } else {
         ParodyBadge::LuminaDual
     }
@@ -770,134 +871,287 @@ fn draw_resolved_logo(
 
 /// 纯 Rust 抗锯齿 SDF 绘制原创游戏风致敬徽章（不抄袭任何注册商标字形或轮廓）。
 fn render_parody_badge(badge: ParodyBadge, size: u32, dark_bg: bool) -> RgbaImage {
-    let s = size.max(16);
+    let s = size.max(20);
     let mut img = RgbaImage::from_pixel(s, s, Rgba([0, 0, 0, 0]));
     let cx = s as f32 * 0.5;
     let cy = s as f32 * 0.5;
     let r = s as f32 * 0.45;
+    // 像素抗锯齿宽度（小尺寸下保持清晰不糊）
+    let aa = (1.15f32).min(r * 0.08);
+    // 预采样 α 曲线折线点（归一化到 [-1, 1] 坐标系），保证索尼 α 徽章顺滑优雅、绝不出现斜杠 Ø 观感
+    let alpha_pts: [(f32, f32); 25] = [
+        (0.56, -0.46),
+        (0.42, -0.24),
+        (0.28, -0.02),
+        (0.14, 0.20),
+        (-0.02, 0.36),
+        (-0.20, 0.44),
+        (-0.38, 0.41),
+        (-0.52, 0.29),
+        (-0.59, 0.11),
+        (-0.60, -0.08),
+        (-0.54, -0.26),
+        (-0.42, -0.39),
+        (-0.24, -0.44),
+        (-0.05, -0.39),
+        (0.11, -0.25),
+        (0.23, -0.06),
+        (0.32, 0.14),
+        (0.40, 0.32),
+        (0.49, 0.42),
+        (0.58, 0.43),
+        (0.64, 0.37),
+        (0.66, 0.31),
+        (0.66, 0.31),
+        (0.66, 0.31),
+        (0.66, 0.31),
+    ];
 
     for y in 0..s {
         for x in 0..s {
             let dx = x as f32 + 0.5 - cx;
             let dy = y as f32 + 0.5 - cy;
+            let nx = dx / r;
+            let ny = dy / r;
             let dist = (dx * dx + dy * dy).sqrt();
             let px = match badge {
                 ParodyBadge::RedDotOptik => {
-                    // 深红圆底 + 极简白光圈双切环 + 中心微点（一眼意会红点光学）
-                    let outer = smoothstep(r + 0.8, r - 0.8, dist);
+                    // 深红圆底 + 极简白光圈环 + 中心光学亮核（红点光学致敬）
+                    let outer = smoothstep(r + aa, r - aa, dist);
                     if outer <= 0.0 {
                         Rgba([0, 0, 0, 0])
                     } else {
-                        let ring = smoothstep(r * 0.72, r * 0.64, dist)
+                        let ring = smoothstep(r * 0.68, r * 0.60, dist)
                             * smoothstep(r * 0.44, r * 0.52, dist);
                         let dot = smoothstep(r * 0.24, r * 0.16, dist);
-                        let notch = if dx.abs() < r * 0.08 && dy < 0.0 {
-                            0.0
-                        } else {
-                            1.0
-                        };
-                        let white_mix = ((ring * notch) + dot).clamp(0.0, 1.0);
-                        let base = [212.0, 34.0, 46.0];
+                        let top_glint = smoothstep(r * 0.88, r * 0.78, dist)
+                            * smoothstep(r * 0.68, r * 0.78, dist)
+                            * smoothstep(-0.15, -0.55, ny)
+                            * 0.22;
+                        let white_mix = (ring + dot + top_glint).clamp(0.0, 1.0);
+                        let base = [214.0, 32.0, 44.0];
+                        let col = lerp_rgb(base, [252.0, 250.0, 250.0], white_mix);
                         Rgba([
-                            (base[0] * (1.0 - white_mix) + 250.0 * white_mix) as u8,
-                            (base[1] * (1.0 - white_mix) + 248.0 * white_mix) as u8,
-                            (base[2] * (1.0 - white_mix) + 248.0 * white_mix) as u8,
+                            col[0] as u8,
+                            col[1] as u8,
+                            col[2] as u8,
                             (outer * 255.0) as u8,
                         ])
                     }
                 }
                 ParodyBadge::AmberAlpha => {
-                    // 暖琥珀圆角方章 + 斜切光路双线
-                    let box_d = rounded_box_sdf(dx, dy, r * 0.88, r * 0.88, r * 0.26);
-                    let alpha = smoothstep(0.8, -0.8, box_d);
+                    // 暖橙金圆角方章 + 纯 SDF 丝滑白色 α 曲线（一眼索尼 α，彻底告别 Ø/🚫 观感）
+                    let box_d = rounded_box_sdf(dx, dy, r * 0.92, r * 0.92, r * 0.26);
+                    let alpha = smoothstep(aa, -aa, box_d);
                     if alpha <= 0.0 {
                         Rgba([0, 0, 0, 0])
                     } else {
-                        let ring = smoothstep(r * 0.52, r * 0.44, dist)
-                            * smoothstep(r * 0.24, r * 0.32, dist);
-                        let slash = smoothstep(r * 0.13, r * 0.06, (dx * 0.72 + dy * 0.72).abs())
-                            * smoothstep(r * 0.62, r * 0.52, dist);
-                        let fg = (ring + slash).clamp(0.0, 1.0);
-                        let bg = [226.0, 134.0, 38.0];
-                        let ink = if dark_bg {
-                            [20.0f32, 22.0, 30.0]
-                        } else {
-                            [255.0f32, 255.0, 255.0]
-                        };
+                        let d_curve = polyline_sdf(nx, ny, &alpha_pts[..22]) * r;
+                        let stroke_half = (r * 0.115).max(1.3);
+                        let fg =
+                            smoothstep(stroke_half + aa * 0.8, stroke_half - aa * 0.8, d_curve);
+                        // 微妙纵向暖橙渐变
+                        let grad = ((ny + 1.0) * 0.5).clamp(0.0, 1.0);
+                        let bg = lerp_rgb([238.0, 128.0, 34.0], [214.0, 92.0, 24.0], grad);
+                        let ink = [255.0, 252.0, 248.0];
+                        let col = lerp_rgb(bg, ink, fg);
                         Rgba([
-                            (bg[0] * (1.0 - fg) + ink[0] * fg) as u8,
-                            (bg[1] * (1.0 - fg) + ink[1] * fg) as u8,
-                            (bg[2] * (1.0 - fg) + ink[2] * fg) as u8,
+                            col[0] as u8,
+                            col[1] as u8,
+                            col[2] as u8,
                             (alpha * 255.0) as u8,
                         ])
                     }
                 }
-                ParodyBadge::CrimsonArc => {
-                    // 绯红双弧不闭合光圈环
-                    let outer = smoothstep(r + 0.8, r - 0.8, dist);
-                    let inner = smoothstep(r * 0.52, r * 0.60, dist);
-                    let gap = if dx > 0.0 && dy.abs() < r * 0.28 {
-                        0.0
-                    } else {
-                        1.0
-                    };
-                    let core = smoothstep(r * 0.30, r * 0.22, dist);
-                    let a = ((outer * inner * gap) + core).clamp(0.0, 1.0);
-                    Rgba([208, 42, 54, (a * 255.0) as u8])
-                }
-                ParodyBadge::PrismYellow => {
-                    // 琥珀黄菱形五棱镜几何标
-                    let manhattan = dx.abs() + dy.abs();
-                    let diamond = smoothstep(r * 1.18, r * 1.06, manhattan);
-                    if diamond <= 0.0 {
+                ParodyBadge::CanonRedRing => {
+                    // 绯红光学红圈 C 标（大开口锐利 C 环 + 开口内侧银白/绯红折光尖点，无靶心圆点）
+                    let outer = smoothstep(r + aa, r - aa, dist);
+                    let inner = smoothstep(r * 0.50 - aa, r * 0.50 + aa, dist);
+                    let angle = dy.atan2(dx); // [-pi, pi], 右侧为 0
+                    let open_gap = smoothstep(0.42, 0.58, angle.abs());
+                    let ring_a = outer * inner * open_gap;
+                    // 右侧开口处放一枚纤细水平镜头卡口对位小红点（仅占开口中心偏内）
+                    let notch_d = ((dx - r * 0.58).powi(2) + dy.powi(2)).sqrt();
+                    let notch_a = smoothstep(r * 0.16 + aa * 0.7, r * 0.16 - aa * 0.7, notch_d);
+                    let a = (ring_a + notch_a).clamp(0.0, 1.0);
+                    if a <= 0.0 {
                         Rgba([0, 0, 0, 0])
                     } else {
-                        let stripe = if (dx - dy * 0.45).abs() < r * 0.14 {
-                            1.0
+                        let col = if notch_a > ring_a && dark_bg {
+                            [248.0, 96.0, 98.0]
                         } else {
-                            0.0
+                            [208.0, 32.0, 44.0]
                         };
-                        let bg = [238.0, 192.0, 36.0];
-                        let ink = [26.0, 28.0, 34.0];
-                        Rgba([
-                            (bg[0] * (1.0 - stripe) + ink[0] * stripe) as u8,
-                            (bg[1] * (1.0 - stripe) + ink[1] * stripe) as u8,
-                            (bg[2] * (1.0 - stripe) + ink[2] * stripe) as u8,
-                            (diamond * 255.0) as u8,
-                        ])
+                        Rgba([col[0] as u8, col[1] as u8, col[2] as u8, (a * 255.0) as u8])
                     }
                 }
-                ParodyBadge::FilmSprocket => {
-                    // 胶片齿孔窗格标（炭黑/祖母绿）
-                    let box_d = rounded_box_sdf(dx, dy, r * 0.92, r * 0.72, r * 0.16);
-                    let alpha = smoothstep(0.8, -0.8, box_d);
+                ParodyBadge::LumixSteel => {
+                    // 松下/LUMIX 专属：曜黑钢蓝圆角方章 + 干练亮白几何 L + 右上红点（L-Mount 基因）
+                    let box_d = rounded_box_sdf(dx, dy, r * 0.92, r * 0.92, r * 0.24);
+                    let alpha = smoothstep(aa, -aa, box_d);
                     if alpha <= 0.0 {
                         Rgba([0, 0, 0, 0])
                     } else {
-                        let win_d = rounded_box_sdf(dx, dy, r * 0.50, r * 0.36, r * 0.08);
-                        let is_window = smoothstep(0.6, -0.6, win_d);
-                        let sprocket = dy.abs() > r * 0.48
-                            && dy.abs() < r * 0.62
-                            && (((dx + r).rem_euclid(r * 0.42)) < r * 0.22);
-                        let accent = if is_window > 0.5 || sprocket {
-                            1.0
+                        let grad = ((ny + 1.0) * 0.5).clamp(0.0, 1.0);
+                        let mut col = lerp_rgb([34.0, 44.0, 62.0], [18.0, 24.0, 36.0], grad);
+                        // 细银边框，暗底/亮底皆清晰
+                        let border = smoothstep(-r * 0.11, -r * 0.02, box_d)
+                            * if dark_bg { 0.42 } else { 0.16 };
+                        col = lerp_rgb(col, [186.0, 206.0, 232.0], border);
+
+                        // 几何 L：竖笔 + 底横笔
+                        let d_vert = segment_sdf(nx, ny, -0.26, -0.44, -0.26, 0.42) * r;
+                        let d_horiz = segment_sdf(nx, ny, -0.26, 0.42, 0.34, 0.42) * r;
+                        let d_l = d_vert.min(d_horiz);
+                        let sw = (r * 0.135).max(1.4);
+                        let l_mask = smoothstep(sw + aa * 0.7, sw - aa * 0.7, d_l);
+                        col = lerp_rgb(col, [246.0, 250.0, 255.0], l_mask);
+
+                        // 右上精致绯红定位点（象征 L 卡口 / 红标）
+                        let dot_d = ((nx - 0.32).powi(2) + (ny + 0.30).powi(2)).sqrt() * r;
+                        let dot_m = smoothstep(r * 0.145 + aa * 0.7, r * 0.145 - aa * 0.7, dot_d);
+                        col = lerp_rgb(col, [230.0, 52.0, 64.0], dot_m);
+
+                        Rgba([
+                            col[0] as u8,
+                            col[1] as u8,
+                            col[2] as u8,
+                            (alpha * 255.0) as u8,
+                        ])
+                    }
+                }
+                ParodyBadge::NikonPrism => {
+                    // 尼康专属：经典明黄圆角方章 + 锐利炭黑几何 N + 右下光束斜切纹
+                    let box_d = rounded_box_sdf(dx, dy, r * 0.92, r * 0.92, r * 0.22);
+                    let alpha = smoothstep(aa, -aa, box_d);
+                    if alpha <= 0.0 {
+                        Rgba([0, 0, 0, 0])
+                    } else {
+                        let mut col = [244.0, 198.0, 28.0];
+                        // 右下微妙浅金斜光带
+                        let sheen = smoothstep(0.18, 0.04, (nx + ny - 0.65).abs()) * 0.35;
+                        col = lerp_rgb(col, [255.0, 232.0, 118.0], sheen);
+
+                        // 居中炭黑几何 N
+                        let d_left = segment_sdf(nx, ny, -0.34, 0.40, -0.34, -0.40) * r;
+                        let d_diag = segment_sdf(nx, ny, -0.34, -0.40, 0.34, 0.40) * r;
+                        let d_right = segment_sdf(nx, ny, 0.34, 0.40, 0.34, -0.40) * r;
+                        let d_n = d_left.min(d_diag).min(d_right);
+                        let sw = (r * 0.12).max(1.3);
+                        let n_mask = smoothstep(sw + aa * 0.7, sw - aa * 0.7, d_n);
+                        col = lerp_rgb(col, [20.0, 22.0, 28.0], n_mask);
+
+                        Rgba([
+                            col[0] as u8,
+                            col[1] as u8,
+                            col[2] as u8,
+                            (alpha * 255.0) as u8,
+                        ])
+                    }
+                }
+                ParodyBadge::FujiFilm => {
+                    // 富士专属：经典祖母绿胶片底 + 上下齿孔微刻 + 居中亮白几何 F
+                    let box_d = rounded_box_sdf(dx, dy, r * 0.94, r * 0.84, r * 0.20);
+                    let alpha = smoothstep(aa, -aa, box_d);
+                    if alpha <= 0.0 {
+                        Rgba([0, 0, 0, 0])
+                    } else {
+                        let mut col = [22.0, 128.0, 92.0];
+                        // 顶部与底部精细齿孔
+                        let in_sprocket = ny.abs() > 0.62
+                            && ny.abs() < 0.74
+                            && (((nx + 1.0).rem_euclid(0.44)) > 0.12)
+                            && (((nx + 1.0).rem_euclid(0.44)) < 0.30);
+                        if in_sprocket {
+                            col = lerp_rgb(col, [232.0, 248.0, 240.0], 0.55);
+                        }
+                        // 居中亮白 F
+                        let d_stem = segment_sdf(nx, ny, -0.22, -0.38, -0.22, 0.40) * r;
+                        let d_top = segment_sdf(nx, ny, -0.22, -0.38, 0.30, -0.38) * r;
+                        let d_mid = segment_sdf(nx, ny, -0.22, 0.02, 0.20, 0.02) * r;
+                        let d_f = d_stem.min(d_top).min(d_mid);
+                        let sw = (r * 0.115).max(1.3);
+                        let f_mask = smoothstep(sw + aa * 0.7, sw - aa * 0.7, d_f);
+                        col = lerp_rgb(col, [252.0, 255.0, 253.0], f_mask);
+
+                        Rgba([
+                            col[0] as u8,
+                            col[1] as u8,
+                            col[2] as u8,
+                            (alpha * 255.0) as u8,
+                        ])
+                    }
+                }
+                ParodyBadge::HasselFrame => {
+                    // 哈苏专属：冷银灰/深曜黑方章 + 极简中画幅几何 H
+                    let box_d = rounded_box_sdf(dx, dy, r * 0.90, r * 0.90, r * 0.16);
+                    let alpha = smoothstep(aa, -aa, box_d);
+                    if alpha <= 0.0 {
+                        Rgba([0, 0, 0, 0])
+                    } else {
+                        let mut col = if dark_bg {
+                            [30.0, 34.0, 42.0]
+                        } else {
+                            [28.0, 31.0, 38.0]
+                        };
+                        let border = smoothstep(-r * 0.12, -r * 0.02, box_d) * 0.45;
+                        col = lerp_rgb(col, [210.0, 216.0, 224.0], border);
+
+                        let d_l = segment_sdf(nx, ny, -0.30, -0.42, -0.30, 0.42) * r;
+                        let d_r = segment_sdf(nx, ny, 0.30, -0.42, 0.30, 0.42) * r;
+                        let d_bar = segment_sdf(nx, ny, -0.30, 0.0, 0.30, 0.0) * r;
+                        let d_h = d_l.min(d_r).min(d_bar);
+                        let sw = (r * 0.105).max(1.25);
+                        let h_mask = smoothstep(sw + aa * 0.7, sw - aa * 0.7, d_h);
+                        col = lerp_rgb(col, [242.0, 245.0, 250.0], h_mask);
+
+                        Rgba([
+                            col[0] as u8,
+                            col[1] as u8,
+                            col[2] as u8,
+                            (alpha * 255.0) as u8,
+                        ])
+                    }
+                }
+                ParodyBadge::CompactFinder => {
+                    // 理光/奥林巴斯/OM/适马：冷铁蓝灰方章 + 四角取景框线 + 中心蓝宝石对焦方点
+                    let box_d = rounded_box_sdf(dx, dy, r * 0.92, r * 0.84, r * 0.22);
+                    let alpha = smoothstep(aa, -aa, box_d);
+                    if alpha <= 0.0 {
+                        Rgba([0, 0, 0, 0])
+                    } else {
+                        let mut col = [42.0, 54.0, 74.0];
+                        let border = smoothstep(-r * 0.11, -r * 0.02, box_d)
+                            * if dark_bg { 0.38 } else { 0.14 };
+                        col = lerp_rgb(col, [160.0, 194.0, 240.0], border);
+
+                        // 四角取景框折角
+                        let frame_d = rounded_box_sdf(dx, dy, r * 0.56, r * 0.44, r * 0.06).abs();
+                        let sw = (r * 0.065).max(1.0);
+                        let in_corner = nx.abs() > 0.22 || ny.abs() > 0.18;
+                        let corner_m = if in_corner {
+                            smoothstep(sw + aa * 0.6, sw - aa * 0.6, frame_d)
                         } else {
                             0.0
                         };
-                        let bg = [28.0, 132.0, 96.0];
-                        let fg = [248.0, 250.0, 248.0];
+                        col = lerp_rgb(col, [238.0, 244.0, 252.0], corner_m);
+
+                        let focus_d = rounded_box_sdf(dx, dy, r * 0.16, r * 0.16, r * 0.04);
+                        let focus_m = smoothstep(aa * 0.7, -aa * 0.7, focus_d);
+                        col = lerp_rgb(col, [110.0, 186.0, 255.0], focus_m);
+
                         Rgba([
-                            (bg[0] * (1.0 - accent) + fg[0] * accent) as u8,
-                            (bg[1] * (1.0 - accent) + fg[1] * accent) as u8,
-                            (bg[2] * (1.0 - accent) + fg[2] * accent) as u8,
+                            col[0] as u8,
+                            col[1] as u8,
+                            col[2] as u8,
                             (alpha * 255.0) as u8,
                         ])
                     }
                 }
                 ParodyBadge::LuminaDual => {
-                    // 白露双瞳几何光圈：深靛圆角底 + 冰蓝外环 + 暖珀中心瞳
+                    // 白露双瞳几何光圈：深靛圆角底 + 细银边 + 冰蓝外环 + 暖珀中心瞳
                     let box_d = rounded_box_sdf(dx, dy, r * 0.92, r * 0.92, r * 0.28);
-                    let alpha = smoothstep(0.8, -0.8, box_d);
+                    let alpha = smoothstep(aa, -aa, box_d);
                     if alpha <= 0.0 {
                         Rgba([0, 0, 0, 0])
                     } else {
@@ -905,6 +1159,9 @@ fn render_parody_badge(badge: ParodyBadge, size: u32, dark_bg: bool) -> RgbaImag
                             * smoothstep(r * 0.40, r * 0.48, dist);
                         let pupil = smoothstep(r * 0.28, r * 0.20, dist);
                         let mut col = [22.0f32, 30.0, 46.0];
+                        let border = smoothstep(-r * 0.11, -r * 0.02, box_d)
+                            * if dark_bg { 0.38 } else { 0.14 };
+                        col = lerp_rgb(col, [148.0, 184.0, 242.0], border);
                         col = lerp_rgb(col, [108.0, 168.0, 255.0], ring);
                         col = lerp_rgb(col, [242.0, 184.0, 88.0], pupil);
                         Rgba([
@@ -920,6 +1177,33 @@ fn render_parody_badge(badge: ParodyBadge, size: u32, dark_bg: bool) -> RgbaImag
         }
     }
     img
+}
+
+fn segment_sdf(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = bax * bax + bay * bay;
+    let h = if denom > 1e-6 {
+        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = pax - bax * h;
+    let dy = pay - bay * h;
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn polyline_sdf(px: f32, py: f32, pts: &[(f32, f32)]) -> f32 {
+    let mut best = f32::MAX;
+    for pair in pts.windows(2) {
+        let d = segment_sdf(px, py, pair[0].0, pair[0].1, pair[1].0, pair[1].1);
+        if d < best {
+            best = d;
+        }
+    }
+    best
 }
 
 fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -1247,8 +1531,78 @@ mod tests {
         );
         assert_eq!(
             resolve_logo(&cfg, "FUJIFILM", "X-T5"),
-            ResolvedLogo::Parody(ParodyBadge::FilmSprocket)
+            ResolvedLogo::Parody(ParodyBadge::FujiFilm)
         );
+        assert_eq!(
+            resolve_logo(&cfg, "Panasonic", "DC-S1"),
+            ResolvedLogo::Parody(ParodyBadge::LumixSteel)
+        );
+        assert_eq!(
+            resolve_logo(&cfg, "Canon", "Canon EOS 80D"),
+            ResolvedLogo::Parody(ParodyBadge::CanonRedRing)
+        );
+        assert_ne!(
+            resolve_logo(&cfg, "Panasonic", "DC-S1"),
+            resolve_logo(&cfg, "Canon", "Canon EOS 80D")
+        );
+    }
+
+    #[test]
+    fn brand_extraction_strips_model_suffixes_and_renders_badge_sheet() {
+        assert_eq!(
+            detected_brand_keyword("", "Panasonic DC-S1").as_deref(),
+            Some("Panasonic")
+        );
+        assert_eq!(
+            detected_brand_keyword("SONY", "SONY ZV-E10M2").as_deref(),
+            Some("SONY")
+        );
+        assert_eq!(
+            detected_brand_keyword("Canon", "Canon EOS 80D").as_deref(),
+            Some("Canon")
+        );
+        assert_eq!(
+            detected_brand_keyword("", "ILCE-7M4").as_deref(),
+            Some("SONY")
+        );
+        assert_eq!(
+            detected_brand_keyword("NIKON CORPORATION", "NIKON Z 8").as_deref(),
+            Some("Nikon")
+        );
+        assert_eq!(
+            detected_brand_keyword("Hasselblad", "X2D 100C").as_deref(),
+            Some("Hasselblad")
+        );
+        assert_eq!(
+            detected_brand_keyword("Phase One", "IQ4 150MP").as_deref(),
+            Some("Phase")
+        );
+        assert_eq!(detected_brand_keyword("", "IMG_0001.JPG"), None);
+
+        // 支持通过环境变量导出 9 套徽章对比图做视觉验收
+        if let Ok(dump_dir) = std::env::var("LUMINA_DUMP_BADGES") {
+            let _ = fs::create_dir_all(&dump_dir);
+            let cell = 128u32;
+            let count = ParodyBadge::ALL.len() as u32;
+            let mut sheet =
+                RgbaImage::from_pixel(cell * count, cell * 2, Rgba([248, 249, 251, 255]));
+            // 下半部分铺暗色底，检验深色画框下可见度
+            for y in cell..(cell * 2) {
+                for x in 0..(cell * count) {
+                    sheet.put_pixel(x, y, Rgba([20, 24, 34, 255]));
+                }
+            }
+            for (idx, badge) in ParodyBadge::ALL.iter().enumerate() {
+                let light = render_parody_badge(*badge, 84, false);
+                let dark = render_parody_badge(*badge, 84, true);
+                let x0 = (idx as u32 * cell + (cell - 84) / 2) as i32;
+                let y_top = ((cell - 84) / 2) as i32;
+                let y_bot = (cell + (cell - 84) / 2) as i32;
+                blit_alpha(&mut sheet, &light, x0, y_top);
+                blit_alpha(&mut sheet, &dark, x0, y_bot);
+            }
+            let _ = sheet.save(Path::new(&dump_dir).join("badges_sheet.png"));
+        }
     }
 
     #[test]

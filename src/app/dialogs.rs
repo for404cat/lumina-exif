@@ -7,7 +7,7 @@ use eframe::egui::{
     ScrollArea, Sense, Stroke, TextEdit, Vec2,
 };
 
-use crate::frame_watermark::FrameStyle;
+use crate::frame_watermark::{self, BrandLogoRule, FrameStyle, ResolvedLogo};
 use crate::i18n;
 use crate::model::format_bytes;
 use crate::platform;
@@ -746,16 +746,24 @@ impl ExifStudioApp {
             return;
         }
         let p = widgets::palette_ctx(ctx);
-        let has_private_logo = self.settings.frame_logo.private_logo_path.is_some();
-        let brand_rule_count = self.settings.frame_logo.brand_rules.len();
+        let logo_settings_snapshot = self.settings.frame_logo.clone();
+        let brand_rule_count = logo_settings_snapshot.brand_rules.len();
         let mut open = true;
         let mut export_single = false;
         let mut export_batch = false;
         let mut open_logo_settings = false;
+        let mut quick_upload_brand: Option<String> = None;
+        let mut quick_upload_private = false;
 
         let Some(dialog) = self.frame_dialog.as_mut() else {
             return;
         };
+        let detected_brand =
+            frame_watermark::detected_brand_keyword(&dialog.meta.make, &dialog.meta.model);
+        let mut effective_logo = logo_settings_snapshot;
+        effective_logo.only_private_logo = dialog.only_private_logo;
+        let resolved_logo =
+            frame_watermark::resolve_logo(&effective_logo, &dialog.meta.make, &dialog.meta.model);
         let target_count = dialog.targets.len();
         let busy = dialog.export_busy;
 
@@ -925,47 +933,128 @@ impl ExifStudioApp {
                                     {
                                         dialog.preview_dirty = true;
                                     }
+                                    ui.add_space(4.0);
+                                    let (status_text, status_color) = if dialog.only_private_logo {
+                                        match &resolved_logo {
+                                            ResolvedLogo::CustomImage(path) => {
+                                                let fname = path
+                                                    .file_name()
+                                                    .map(|n| n.to_string_lossy().into_owned())
+                                                    .unwrap_or_default();
+                                                (
+                                                    if i18n::is_en() {
+                                                        format!("Active: private logo ({fname})")
+                                                    } else {
+                                                        format!("当前生效：私有 Logo（{fname}）")
+                                                    },
+                                                    p.amber,
+                                                )
+                                            }
+                                            _ => (
+                                                i18n::tr(
+                                                    "尚未上传私有 Logo（当前隐藏徽章）",
+                                                    "No private logo uploaded yet (emblem hidden)",
+                                                )
+                                                .to_string(),
+                                                p.coffee,
+                                            ),
+                                        }
+                                    } else {
+                                        let brand_prefix = match &detected_brand {
+                                            Some(b) => {
+                                                if i18n::is_en() {
+                                                    format!("Detected: {b}")
+                                                } else {
+                                                    format!("识别品牌：{b}")
+                                                }
+                                            }
+                                            None => i18n::tr(
+                                                "未检出机身品牌",
+                                                "No camera brand detected",
+                                            )
+                                            .to_string(),
+                                        };
+                                        match &resolved_logo {
+                                            ResolvedLogo::CustomImage(path) => {
+                                                let fname = path
+                                                    .file_name()
+                                                    .map(|n| n.to_string_lossy().into_owned())
+                                                    .unwrap_or_default();
+                                                (
+                                                    if i18n::is_en() {
+                                                        format!("{brand_prefix} → custom {fname}")
+                                                    } else {
+                                                        format!("{brand_prefix} → 自定义商标 {fname}")
+                                                    },
+                                                    p.green,
+                                                )
+                                            }
+                                            ResolvedLogo::Parody(badge) => (
+                                                if i18n::is_en() {
+                                                    format!("{brand_prefix} → {}", badge.label())
+                                                } else {
+                                                    format!("{brand_prefix} → 内置「{}」", badge.label())
+                                                },
+                                                if detected_brand.is_some() {
+                                                    p.ice
+                                                } else {
+                                                    p.coffee
+                                                },
+                                            ),
+                                            ResolvedLogo::None => (
+                                                if i18n::is_en() {
+                                                    format!("{brand_prefix} → text only")
+                                                } else {
+                                                    format!("{brand_prefix} → 纯文字（无徽章）")
+                                                },
+                                                p.coffee,
+                                            ),
+                                        }
+                                    };
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(status_text)
+                                                .size(11.0)
+                                                .color(status_color),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add_space(4.0);
                                     ui.horizontal(|ui| {
                                         ui.set_width(RIGHT_INNER_W);
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new(if dialog.only_private_logo {
-                                                    if has_private_logo {
-                                                        i18n::tr(
-                                                            "当前：已绑定私有 Logo",
-                                                            "Active: custom private logo",
-                                                        )
-                                                        .to_string()
-                                                    } else {
-                                                        i18n::tr(
-                                                            "尚未上传私有 Logo，请前往设置上传",
-                                                            "No private logo uploaded yet — open Settings",
-                                                        )
-                                                        .to_string()
-                                                    }
-                                                } else if i18n::is_en() {
-                                                    format!(
-                                                        "Brand mappings: {brand_rule_count} · fallback: built-in emblem"
-                                                    )
-                                                } else {
-                                                    format!(
-                                                        "已配品牌映射 {brand_rule_count} 条 · 未命中时使用内置徽章"
-                                                    )
-                                                })
-                                                .size(10.5)
-                                                .color(p.coffee),
+                                        if dialog.only_private_logo {
+                                            if widgets::btn_secondary(
+                                                ui,
+                                                i18n::tr("上传私有 Logo…", "Upload Private Logo…"),
                                             )
-                                            .truncate(),
-                                        );
+                                            .clicked()
+                                            {
+                                                quick_upload_private = true;
+                                            }
+                                        } else if let Some(brand) = &detected_brand {
+                                            let btn_text = if i18n::is_en() {
+                                                format!("Set Logo for {brand}…")
+                                            } else {
+                                                format!("为 {brand} 上传商标…")
+                                            };
+                                            if widgets::btn_secondary(ui, &btn_text).clicked() {
+                                                quick_upload_brand = Some(brand.clone());
+                                            }
+                                        }
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
-                                                if widgets::btn_ghost(
-                                                    ui,
-                                                    i18n::tr("管理商标…", "Manage Logos…"),
-                                                )
-                                                .clicked()
-                                                {
+                                                let manage_label = if brand_rule_count > 0 {
+                                                    if i18n::is_en() {
+                                                        format!("Manage Logos ({brand_rule_count})…")
+                                                    } else {
+                                                        format!("管理商标 ({brand_rule_count})…")
+                                                    }
+                                                } else {
+                                                    i18n::tr("管理商标…", "Manage Logos…")
+                                                        .to_string()
+                                                };
+                                                if widgets::btn_ghost(ui, &manage_label).clicked() {
                                                     open_logo_settings = true;
                                                 }
                                             },
@@ -1175,6 +1264,72 @@ impl ExifStudioApp {
         if !open {
             self.frame_dialog = None;
             return;
+        }
+        if quick_upload_private
+            && let Some(path) = rfd::FileDialog::new()
+                .set_title(i18n::tr("选择私有 Logo 图片", "Select Private Logo Image"))
+                .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                .pick_file()
+        {
+            match frame_watermark::import_logo_file(&path, "private_logo") {
+                Ok(saved_path) => {
+                    self.settings.frame_logo.private_logo_path = Some(saved_path);
+                    self.settings.save();
+                    if let Some(dialog) = self.frame_dialog.as_mut() {
+                        dialog.preview_dirty = true;
+                    }
+                    self.set_toast(
+                        ToastKind::Success,
+                        i18n::tr(
+                            "私有 Logo 已绑定并刷新预览",
+                            "Private logo applied & preview updated",
+                        ),
+                    );
+                }
+                Err(err) => self.set_toast(ToastKind::Error, err),
+            }
+        }
+        if let Some(brand) = quick_upload_brand
+            && let Some(path) = rfd::FileDialog::new()
+                .set_title(if i18n::is_en() {
+                    format!("Select Logo Image for {brand}")
+                } else {
+                    format!("选择 {brand} 品牌商标图片")
+                })
+                .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                .pick_file()
+        {
+            match frame_watermark::import_logo_file(&path, &brand) {
+                Ok(saved_path) => {
+                    if let Some(existing) = self
+                        .settings
+                        .frame_logo
+                        .brand_rules
+                        .iter_mut()
+                        .find(|r| r.keyword.eq_ignore_ascii_case(&brand))
+                    {
+                        existing.logo_path = saved_path;
+                    } else {
+                        self.settings.frame_logo.brand_rules.push(BrandLogoRule {
+                            keyword: brand.clone(),
+                            logo_path: saved_path,
+                        });
+                    }
+                    self.settings.save();
+                    if let Some(dialog) = self.frame_dialog.as_mut() {
+                        dialog.preview_dirty = true;
+                    }
+                    self.set_toast(
+                        ToastKind::Success,
+                        if i18n::is_en() {
+                            format!("Logo bound for {brand} & preview updated")
+                        } else {
+                            format!("已为 {brand} 绑定自定义商标并刷新预览")
+                        },
+                    );
+                }
+                Err(err) => self.set_toast(ToastKind::Error, err),
+            }
         }
         if open_logo_settings {
             self.frame_dialog = None;
