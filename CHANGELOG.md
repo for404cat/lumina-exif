@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+### 计划中
+
+- 编辑操作的撤销/重做。
+- 搜索语法与保存的筛选（智能相册）。
+- 目录变更监听与增量刷新。
+
+## [0.3.0] - 2026-12-15
+
+**Lumina EXIF（白露影像台）** 品牌焕新与大版本升级：内置中英双语、分类式高级设置中心、EXIF 画框水印（9 套原创徽章 / 自定义与私有商标 / 分辨率与轻量双水印）、v2 抗裁剪/抗二创隐写水印、统计页互动开源足迹地图、零依赖自动选片与 `lumina-plugin/1` 双向插件 API，以及 Windows Intel Arc 渲染稳定与低功耗优化。
+
 ### 新增
 
 - **品牌与图标焕新**：对外界面、文档与项目主页升级为 **Lumina EXIF（白露影像台）**（仓库更名为 `for404cat/lumina-exif`，包名与配置目录保持 `exif-studio` 兼容）；启用全新双瞳几何光圈图标（含矢量 SVG、运行时窗口/任务栏图标以及 Windows `.exe` 多尺寸 `.ico` 资源内嵌）。
@@ -31,12 +41,6 @@
 - 修复关闭本地 API 时 `api_dirty` 标志永不清零、Toast 静置期每 80ms 空转重绘，以及关闭模态弹窗偶发穿透误开大图灯箱的问题。
 - 修复设置页本地 API `curl` 示例路径缺失 `/v1/folders` 的问题。
 - 加固 `AnnotationStore` 并发写盘序列化与 `revision` 脏标记检查，过滤非有限（`NaN`/`Inf`）插件评分，防止多线程并发保存撞车或漏存。
-
-### 计划中
-
-- 编辑操作的撤销/重做。
-- 搜索语法与保存的筛选（智能相册）。
-- 目录变更监听与增量刷新。
 
 ## [0.2.0] - 2026-12-06
 
@@ -91,6 +95,7 @@
 - 视频元数据只读；Linux/macOS 的视频封面依赖外部工具。
 - 本版本仅提供源码构建，没有预编译产物。
 
-[Unreleased]: https://github.com/for404cat/lumina-exif/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/for404cat/lumina-exif/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/for404cat/lumina-exif/releases/tag/v0.3.0
 [0.2.0]: https://github.com/for404cat/lumina-exif/releases/tag/v0.2.0
 [0.1.0]: https://github.com/for404cat/lumina-exif/releases/tag/v0.1.0

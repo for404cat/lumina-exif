@@ -38,7 +38,7 @@ curl -H "Authorization: Bearer $EXIF_STUDIO_TOKEN" \
 {
   "ok": true,
   "name": "Lumina EXIF",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "protocol": "lumina-plugin/1",
   "capabilities": {
     "read_metadata": true,
