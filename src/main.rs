@@ -9,6 +9,7 @@ use exif_studio::settings::{Settings, ThemeMode};
 
 fn main() -> eframe::Result<()> {
     let mut launch = LaunchOptions::default();
+    let mut prefer_vulkan = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -18,6 +19,7 @@ fn main() -> eframe::Result<()> {
             "--dark" => launch.theme_override = Some(ThemeMode::Dark),
             "--en" => launch.lang_override = Some(Language::En),
             "--zh" => launch.lang_override = Some(Language::ZhCn),
+            "--vulkan" => prefer_vulkan = true,
             "--settings" => launch.open_settings = true,
             _ if arg.starts_with("--settings=") => {
                 launch.open_settings = true;
@@ -47,9 +49,17 @@ fn main() -> eframe::Result<()> {
         .unwrap_or_else(|| Settings::load().language);
     i18n::set(initial_lang);
 
-    // 部分 Intel 驱动上 wgpu 的 WGL 后端会栈溢出，仅启用 DX12/Vulkan。
+    // Windows 上强制优先原生 DX12（避免 Intel Arc Vulkan ICD 与 DWM 合成失步导致拖动撕裂/闪黑和 3D 自旋）；
+    // 同时禁用 WGL 以避免部分 Intel 驱动栈溢出，保留 --vulkan 供排障切换。
     let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
-    wgpu_setup.instance_descriptor.backends = eframe::wgpu::Backends::PRIMARY;
+    wgpu_setup.instance_descriptor.backends = if prefer_vulkan {
+        eframe::wgpu::Backends::VULKAN
+    } else if cfg!(target_os = "windows") {
+        eframe::wgpu::Backends::DX12
+    } else {
+        eframe::wgpu::Backends::PRIMARY
+    };
+    wgpu_setup.power_preference = eframe::wgpu::PowerPreference::LowPower;
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(initial_lang.window_title())
@@ -62,6 +72,10 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport,
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            surface: eframe::egui_wgpu::SurfaceConfig {
+                present_mode: eframe::wgpu::PresentMode::Fifo,
+                desired_maximum_frame_latency: Some(2),
+            },
             wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
             ..Default::default()
         },

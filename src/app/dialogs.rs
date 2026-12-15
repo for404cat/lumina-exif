@@ -42,6 +42,10 @@ impl ExifStudioApp {
         let opacity = appear.min(fade_out);
         if appear < 1.0 || fade_out < 1.0 {
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else {
+            // 静态展示期 0 刷新，仅在临近淡出前精准唤醒一次
+            let wait_until_fade = (remaining - 0.26).max(0.05);
+            ctx.request_repaint_after(Duration::from_secs_f32(wait_until_fade));
         }
         egui::Area::new(Id::unique("exif-toast"))
             .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -38.0))

@@ -1744,6 +1744,8 @@ impl ExifStudioApp {
 
     fn publish_api(&mut self, force: bool) {
         if self.api_server.is_none() {
+            // 未启用本地 API 时务必清空 dirty，避免主循环每 1 秒无效定时重绘
+            self.api_dirty = false;
             return;
         }
         if !force && (!self.api_dirty || self.api_last_publish.elapsed() < API_PUBLISH_INTERVAL) {
@@ -2706,13 +2708,11 @@ impl eframe::App for ExifStudioApp {
             || !self.thumb_ready.is_empty()
             || !self.compare_pending.is_empty()
             || self.map_service.has_inflight()
-            || self.preview.loading
-            || self.toast.is_some()
-            || self.pending_action.is_some();
+            || self.preview.loading;
         if busy {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
-        if self.api_dirty {
+        if self.api_dirty && self.api_server.is_some() {
             ctx.request_repaint_after(API_PUBLISH_INTERVAL);
         }
     }

@@ -244,7 +244,7 @@ impl ExifStudioApp {
                             hint_fg,
                         );
                     }
-                    if response.clicked() {
+                    if response.clicked() && !self.modal_open() {
                         open_lightbox = true;
                     }
                 } else if let Some(error) = &self.preview.error {
