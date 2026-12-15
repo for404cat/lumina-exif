@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::frame_watermark::{FrameLogoSettings, FrameStyle};
 use crate::i18n::{self, Language};
 use crate::platform;
 use crate::vision::DuplicateSensitivity;
@@ -124,6 +125,9 @@ pub struct Settings {
     pub watermark_robust: bool,
     pub thumbnail_zoom: f32,
     pub watermark_folder: String,
+    pub frame_folder: String,
+    pub frame_style: FrameStyle,
+    pub frame_logo: FrameLogoSettings,
     pub quarantine_folder: String,
     pub duplicates_layout: DuplicatesLayout,
     pub duplicates_sensitivity: DuplicateSensitivity,
@@ -132,6 +136,7 @@ pub struct Settings {
     pub photo_sort: PhotoSort,
     pub duplicates_sort: DuplicateSort,
     pub api_enabled: bool,
+    pub api_allow_annotations: bool,
     pub api_port: u16,
     pub api_token: String,
 }
@@ -151,6 +156,9 @@ impl Default for Settings {
             watermark_robust: true,
             thumbnail_zoom: 0.22,
             watermark_folder: "watermarked".to_string(),
+            frame_folder: "framed".to_string(),
+            frame_style: FrameStyle::default(),
+            frame_logo: FrameLogoSettings::default(),
             quarantine_folder: DEFAULT_QUARANTINE_FOLDER.to_string(),
             duplicates_layout: DuplicatesLayout::default(),
             duplicates_sensitivity: DuplicateSensitivity::default(),
@@ -159,6 +167,7 @@ impl Default for Settings {
             photo_sort: PhotoSort::default(),
             duplicates_sort: DuplicateSort::default(),
             api_enabled: false,
+            api_allow_annotations: true,
             api_port: DEFAULT_API_PORT,
             api_token: String::new(),
         }
@@ -224,8 +233,12 @@ impl Settings {
         self.compare_max_px = normalize_compare_max_px(self.compare_max_px);
         self.thumbnail_zoom = self.thumbnail_zoom.clamp(0.0, 1.0);
         self.watermark_folder = sanitize_subfolder(&self.watermark_folder, "watermarked");
+        self.frame_folder = sanitize_subfolder(&self.frame_folder, "framed");
         self.quarantine_folder =
             sanitize_subfolder(&self.quarantine_folder, DEFAULT_QUARANTINE_FOLDER);
+        self.frame_logo
+            .brand_rules
+            .retain(|r| !r.keyword.trim().is_empty());
         if self.api_port < 1024 {
             self.api_port = DEFAULT_API_PORT;
         }

@@ -2,7 +2,7 @@
 
 简体中文 | [English](API.en.md)
 
-应用内置一个可选的、仅监听回环地址的只读 HTTP API，用于本机脚本、插件或 AI Agent 查询当前打开的文件夹和媒体元数据。默认关闭。
+应用内置一个可选的、仅监听回环地址的本地插件 HTTP API（协议 `lumina-plugin/1`），用于本机脚本、本地 ONNX/Ollama 推理服务或外部线上 AI 选片插件读取当前打开目录、选中照片与元数据，并按需回写非破坏性的评分、选片状态、角标与标签注解。默认关闭。
 
 ## 启用
 
@@ -20,7 +20,8 @@ curl -H "Authorization: Bearer $EXIF_STUDIO_TOKEN" \
 
 - 只绑定 `127.0.0.1`，不监听局域网地址。
 - 每个请求必须带 `Authorization: Bearer <token>`；Token 比较使用常数时间实现。
-- 只接受 `GET`，不提供写入、删除、缩略图、文件内容或命令执行。
+- 只接受 `GET`、`POST /v1/annotations` 与 `DELETE /v1/annotations`，**永不修改、删除或覆盖任何原始照片/视频文件**，无命令执行入口。
+- 注解写入受设置项「允许外部插件回写评分、选片状态与标签注解」单独控制，且强制校验每条 `path` 必须位于当前打开的目录内，请求体限额 4 MB。
 - `/v1/file` 的 `path` 必须与当前已打开标签页中的文件路径完全一致，不能读取任意路径，也不存在目录遍历入口。
 - 不启用 CORS；响应带 `Cache-Control: no-store` 和 `X-Content-Type-Options: nosniff`。
 - Unix 下配置文件以 `0600` 权限写入。Windows 使用当前用户配置目录，未额外设置 ACL；与当前用户同等权限的本机程序仍可读取 Token。
@@ -31,11 +32,54 @@ curl -H "Authorization: Bearer $EXIF_STUDIO_TOKEN" \
 
 ### `GET /v1/ping`
 
-返回应用名称和版本，用于确认端口可用。
+返回应用名称、版本、协议标识与当前开启的能力开关。
 
 ```json
-{"ok":true,"name":"Exif Studio","version":"0.1.0"}
+{
+  "ok": true,
+  "name": "Lumina EXIF",
+  "version": "0.2.0",
+  "protocol": "lumina-plugin/1",
+  "capabilities": {
+    "read_metadata": true,
+    "read_selection": true,
+    "read_annotations": true,
+    "write_annotations": true,
+    "modify_original_files": false
+  }
+}
 ```
+
+### `GET /v1/selection`
+
+返回当前激活标签页的路径与当前选中的文件列表（供外部本地/线上 AI 插件直接对选区照片运行选片或打标）。
+
+```json
+{
+  "folder_id": 1,
+  "folder_path": "D:\\Photos",
+  "selected": [{ "path": "...", "name": "...", "selected": true, "favorite": false }]
+}
+```
+
+### `GET /v1/annotations[?source=...]`
+
+返回已保存的全部插件/自动选片注解，可按 `source`（插件来源名）过滤。
+
+### `POST /v1/annotations`
+
+允许外部本地或线上 AI 插件批量回写评分（`0..=10`）、选片状态（`pick` / `maybe` / `reject`）、短角标（如 `"闭眼"`、`"构图佳"`）、标签与备注，主界面网格与详情页将实时显示。
+
+```bash
+curl -X POST -H "Authorization: Bearer $EXIF_STUDIO_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"items":[{"path":"D:\\Photos\\P1000100.JPG","source":"local-onnx-cull","status":"pick","score":9.2,"badges":["对焦锐利","微笑"],"tags":["portrait"]}]}' \
+  "http://127.0.0.1:7420/v1/annotations"
+```
+
+### `DELETE /v1/annotations[?path=... | ?source=...]`
+
+按单文件路径、插件来源名或全量清空注解。
 
 ### `GET /v1/folders`
 
@@ -133,10 +177,12 @@ curl -G -H "Authorization: Bearer $EXIF_STUDIO_TOKEN" \
 | 状态码 | 场景 |
 | --- | --- |
 | 200 | 成功 |
-| 400 | `/v1/file` 缺少 `path` |
+| 400 | 缺少 `path` 参数或 JSON 请求体格式错误 |
 | 401 | 缺少或错误的 Bearer Token |
+| 403 | 注解写入权限未开启 |
 | 404 | 文件夹、文件或端点不存在 |
-| 405 | 使用了非 GET 方法 |
+| 405 | 使用了不支持的 HTTP 方法 |
+| 413 | `POST /v1/annotations` 请求体超过 4 MB |
 
 ## 数据一致性
 

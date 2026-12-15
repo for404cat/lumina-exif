@@ -4,6 +4,7 @@ use eframe::egui::{
 };
 
 use crate::api::generate_token;
+use crate::frame_watermark::{self, BrandLogoRule, BuiltinBadgeMode};
 use crate::i18n::{self, Language};
 use crate::model::format_bytes;
 use crate::platform;
@@ -69,11 +70,13 @@ impl ExifStudioApp {
         let metadata_records = self.meta_cache.len();
         let vision_records = self.vision_cache.len();
         let watermark_records = self.watermark_index.len();
+        let annotation_records = self.annotations.len();
         let api_running = self.api_server.is_some();
         let api_port = self.api_server.as_ref().map(|server| server.port);
         let api_error = self.api_error.clone();
         let any_scanning = self.tabs.iter().any(|tab| tab.scanning);
         let mut section = self.settings_section;
+        let mut new_brand_keyword = self.settings_brand_keyword.clone();
 
         let mut open = true;
         let mut apply = false;
@@ -83,6 +86,12 @@ impl ExifStudioApp {
         let mut clear_cache = false;
         let mut open_cache = false;
         let mut clear_watermark_index = false;
+        let mut clear_annotations = false;
+        let mut upload_private_logo = false;
+        let mut clear_private_logo = false;
+        let mut open_logos_dir = false;
+        let mut upload_brand_rule: Option<String> = None;
+        let mut remove_brand_rule: Option<usize> = None;
         let mut copy_token = false;
         let mut copy_curl = false;
         let mut regenerate_token = false;
@@ -164,8 +173,16 @@ impl ExifStudioApp {
                                                 ui,
                                                 &mut draft,
                                                 &p,
-                                                watermark_records,
-                                                &mut clear_watermark_index,
+                                                WorkflowCtx {
+                                                    watermark_records,
+                                                    new_brand_keyword: &mut new_brand_keyword,
+                                                    clear_watermark_index: &mut clear_watermark_index,
+                                                    upload_private_logo: &mut upload_private_logo,
+                                                    clear_private_logo: &mut clear_private_logo,
+                                                    open_logos_dir: &mut open_logos_dir,
+                                                    upload_brand_rule: &mut upload_brand_rule,
+                                                    remove_brand_rule: &mut remove_brand_rule,
+                                                },
                                             );
                                         }
                                         SettingsSection::Api => {
@@ -180,9 +197,11 @@ impl ExifStudioApp {
                                                     api_running,
                                                     api_port,
                                                     api_error: api_error.as_deref(),
+                                                    annotation_records,
                                                     copy_token: &mut copy_token,
                                                     copy_curl: &mut copy_curl,
                                                     regenerate_token: &mut regenerate_token,
+                                                    clear_annotations: &mut clear_annotations,
                                                 },
                                             );
                                         }
@@ -230,6 +249,88 @@ impl ExifStudioApp {
             });
 
         self.settings_section = section;
+        self.settings_brand_keyword = new_brand_keyword;
+
+        if upload_private_logo
+            && let Some(path) = rfd::FileDialog::new()
+                .set_title(i18n::tr("选择私有 Logo 图片", "Select Private Logo Image"))
+                .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                .pick_file()
+        {
+            match frame_watermark::import_logo_file(&path, "private_logo") {
+                Ok(saved_path) => {
+                    draft.frame_logo.private_logo_path = Some(saved_path);
+                    self.set_toast(
+                        ToastKind::Success,
+                        i18n::tr(
+                            "私有 Logo 已导入，点击保存生效",
+                            "Private logo imported — save to apply",
+                        ),
+                    );
+                }
+                Err(err) => self.set_toast(ToastKind::Error, err),
+            }
+        }
+        if clear_private_logo {
+            draft.frame_logo.private_logo_path = None;
+        }
+        if open_logos_dir {
+            let dir = frame_watermark::logos_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            platform::open_directory(&dir);
+        }
+        if let Some(keyword) = upload_brand_rule {
+            let kw = keyword.trim().to_string();
+            if !kw.is_empty()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_title(i18n::tr("选择品牌商标图片", "Select Brand Logo Image"))
+                    .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                    .pick_file()
+            {
+                match frame_watermark::import_logo_file(&path, &kw) {
+                    Ok(saved_path) => {
+                        if let Some(existing) = draft
+                            .frame_logo
+                            .brand_rules
+                            .iter_mut()
+                            .find(|r| r.keyword.eq_ignore_ascii_case(&kw))
+                        {
+                            existing.logo_path = saved_path;
+                        } else {
+                            draft.frame_logo.brand_rules.push(BrandLogoRule {
+                                keyword: kw,
+                                logo_path: saved_path,
+                            });
+                        }
+                        self.settings_brand_keyword.clear();
+                        self.set_toast(
+                            ToastKind::Success,
+                            i18n::tr(
+                                "品牌商标已添加，点击保存生效",
+                                "Brand logo mapping added — save to apply",
+                            ),
+                        );
+                    }
+                    Err(err) => self.set_toast(ToastKind::Error, err),
+                }
+            }
+        }
+        if let Some(idx) = remove_brand_rule
+            && idx < draft.frame_logo.brand_rules.len()
+        {
+            draft.frame_logo.brand_rules.remove(idx);
+        }
+        if clear_annotations {
+            let removed = self.annotations.clear_all();
+            self.set_toast(
+                ToastKind::Success,
+                if i18n::is_en() {
+                    format!("Cleared {removed} plugin / auto-cull annotations")
+                } else {
+                    format!("已清空 {removed} 条插件与自动选片注解")
+                },
+            );
+        }
 
         if choose_cache
             && let Some(path) = rfd::FileDialog::new()
@@ -270,7 +371,7 @@ impl ExifStudioApp {
             };
             let port = api_port.unwrap_or(draft.api_port);
             let cmd = format!(
-                "curl -H \"Authorization: Bearer {}\" http://127.0.0.1:{}/api/folders",
+                "curl -H \"Authorization: Bearer {}\" http://127.0.0.1:{}/v1/folders",
                 if token.is_empty() { "<TOKEN>" } else { &token },
                 port
             );
@@ -327,6 +428,17 @@ struct PerformanceCtx<'a> {
     clear_cache: &'a mut bool,
 }
 
+struct WorkflowCtx<'a> {
+    watermark_records: usize,
+    new_brand_keyword: &'a mut String,
+    clear_watermark_index: &'a mut bool,
+    upload_private_logo: &'a mut bool,
+    clear_private_logo: &'a mut bool,
+    open_logos_dir: &'a mut bool,
+    upload_brand_rule: &'a mut Option<String>,
+    remove_brand_rule: &'a mut Option<usize>,
+}
+
 struct ApiSectionCtx<'a> {
     saved_token: &'a str,
     saved_port: u16,
@@ -334,9 +446,11 @@ struct ApiSectionCtx<'a> {
     api_running: bool,
     api_port: Option<u16>,
     api_error: Option<&'a str>,
+    annotation_records: usize,
     copy_token: &'a mut bool,
     copy_curl: &'a mut bool,
     regenerate_token: &'a mut bool,
+    clear_annotations: &'a mut bool,
 }
 
 fn show_general_section(ui: &mut Ui, draft: &mut settings::Settings, p: &widgets::Palette) {
@@ -639,8 +753,7 @@ fn show_workflow_section(
     ui: &mut Ui,
     draft: &mut settings::Settings,
     p: &widgets::Palette,
-    watermark_records: usize,
-    clear_watermark_index: &mut bool,
+    ctx: WorkflowCtx<'_>,
 ) {
     section_heading(
         ui,
@@ -660,15 +773,15 @@ fn show_workflow_section(
             ))
             .size(12.0),
         );
-        ui.add_space(8.0);
-        ui.columns(2, |cols| {
+        ui.add_space(6.0);
+        ui.columns(3, |cols| {
             cols[0].label(
-                RichText::new(i18n::tr("重复文件隔离文件夹名", "Quarantine Subfolder"))
-                    .size(11.5)
+                RichText::new(i18n::tr("重复隔离目录", "Quarantine Folder"))
+                    .size(11.0)
                     .strong()
                     .color(p.text),
             );
-            cols[0].add_space(3.0);
+            cols[0].add_space(2.0);
             cols[0].add(
                 TextEdit::singleline(&mut draft.quarantine_folder)
                     .hint_text(settings::DEFAULT_QUARANTINE_FOLDER)
@@ -676,27 +789,186 @@ fn show_workflow_section(
             );
 
             cols[1].label(
-                RichText::new(i18n::tr("水印输出子文件夹名", "Watermark Output Subfolder"))
-                    .size(11.5)
+                RichText::new(i18n::tr("隐写水印目录", "Watermark Folder"))
+                    .size(11.0)
                     .strong()
                     .color(p.text),
             );
-            cols[1].add_space(3.0);
+            cols[1].add_space(2.0);
             cols[1].add(
                 TextEdit::singleline(&mut draft.watermark_folder)
                     .hint_text("watermarked")
                     .desired_width(f32::INFINITY),
             );
+
+            cols[2].label(
+                RichText::new(i18n::tr("画框输出目录", "Framed Output"))
+                    .size(11.0)
+                    .strong()
+                    .color(p.text),
+            );
+            cols[2].add_space(2.0);
+            cols[2].add(
+                TextEdit::singleline(&mut draft.frame_folder)
+                    .hint_text("framed")
+                    .desired_width(f32::INFINITY),
+            );
         });
-        ui.add_space(4.0);
-        ui.label(
+    });
+
+    ui.add_space(8.0);
+    section_heading(
+        ui,
+        i18n::tr(
+            "画框商标与私有 Logo 管理",
+            "Frame Watermark Logos & Private Emblem",
+        ),
+        i18n::tr(
+            "默认内置原创几何致敬徽章；可上传自定义品牌商标映射，或一键切换为「仅使用私有 Logo」。",
+            "Ships with original parody emblems; upload custom brand logos or lock to a private logo for all photos.",
+        ),
+        p,
+    );
+    widgets::card_compact(ui, |ui| {
+        let priv_color = if draft.frame_logo.only_private_logo {
+            p.amber
+        } else {
+            p.text
+        };
+        ui.checkbox(
+            &mut draft.frame_logo.only_private_logo,
             RichText::new(i18n::tr(
-                "清理非优选照片时会安全移动到当前根目录下的隔离文件夹，永不静默删除原图。",
-                "Quarantining moves non-best duplicates safely into this subfolder without deleting originals.",
+                "仅使用私有 Logo（无视相机型号，禁用下方全部品牌/内置徽标，统一叠加自定义图案）",
+                "Use Private Logo Only (ignore camera brand, disable all options below)",
             ))
-            .size(10.5)
-            .color(p.coffee),
+            .size(12.0)
+            .strong()
+            .color(priv_color),
         );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+            let priv_label = draft
+                .frame_logo
+                .private_logo_path
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| i18n::tr("未上传私有 Logo", "No private logo set").to_string());
+            ui.label(
+                RichText::new(format!(
+                    "{}{}",
+                    i18n::tr("私有图案：", "Private logo: "),
+                    priv_label
+                ))
+                .size(11.0)
+                .color(p.muted),
+            );
+            if widgets::btn_secondary(ui, i18n::tr("上传私有 Logo…", "Upload Private Logo…"))
+                .clicked()
+            {
+                *ctx.upload_private_logo = true;
+            }
+            if draft.frame_logo.private_logo_path.is_some()
+                && widgets::btn_ghost(ui, i18n::tr("清除", "Clear")).clicked()
+            {
+                *ctx.clear_private_logo = true;
+            }
+            if widgets::btn_ghost(ui, i18n::tr("打开商标目录", "Open Logos Folder")).clicked()
+            {
+                *ctx.open_logos_dir = true;
+            }
+        });
+
+        ui.add_space(8.0);
+        // 勾选「仅使用私有 Logo」时，下方所有内置徽章与品牌映射表全部置灰锁定
+        let brand_controls_enabled = !draft.frame_logo.only_private_logo;
+        ui.add_enabled_ui(brand_controls_enabled, |ui| {
+            ui.label(
+                RichText::new(i18n::tr("默认内置徽章风格", "Built-in Emblem Mode"))
+                    .size(11.5)
+                    .strong()
+                    .color(p.text),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                for mode in BuiltinBadgeMode::ALL {
+                    if widgets::segment_chip(
+                        ui,
+                        mode.label(),
+                        draft.frame_logo.builtin_mode == mode,
+                    )
+                    .clicked()
+                    {
+                        draft.frame_logo.builtin_mode = mode;
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(i18n::tr(
+                    "自定义品牌商标映射（按 EXIF Make / Model 关键词优先匹配）",
+                    "Custom Brand Logo Mapping (matched against EXIF Make / Model)",
+                ))
+                .size(11.5)
+                .strong()
+                .color(p.text),
+            );
+            ui.add_space(4.0);
+            if draft.frame_logo.brand_rules.is_empty() {
+                ui.label(
+                    RichText::new(i18n::tr(
+                        "暂未添加自定义商标。输入品牌关键词（如 LEICA / SONY / XIAOMI / CANON）并上传透明 PNG 即可覆盖默认徽章。",
+                        "No custom brand logos yet. Enter a keyword (e.g. LEICA, SONY, XIAOMI) and upload a PNG to override defaults.",
+                    ))
+                    .size(10.5)
+                    .color(p.coffee),
+                );
+            } else {
+                for (idx, rule) in draft.frame_logo.brand_rules.iter().enumerate() {
+                    let fname = rule
+                        .logo_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| rule.logo_path.display().to_string());
+                    ui.horizontal(|ui| {
+                        widgets::pill(ui, &rule.keyword, p.ice);
+                        ui.label(RichText::new("→").size(11.0).color(p.coffee));
+                        ui.add(
+                            Label::new(RichText::new(&fname).size(11.0).color(p.muted)).truncate(),
+                        )
+                        .on_hover_text(rule.logo_path.display().to_string());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::btn_ghost(ui, i18n::tr("移除", "Remove")).clicked() {
+                                *ctx.remove_brand_rule = Some(idx);
+                            }
+                        });
+                    });
+                }
+            }
+            ui.add_space(5.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(ctx.new_brand_keyword)
+                        .hint_text(i18n::tr("品牌关键词，如 LEICA / SONY", "Keyword e.g. LEICA / SONY"))
+                        .desired_width(210.0),
+                );
+                if ui
+                    .add_enabled(
+                        !ctx.new_brand_keyword.trim().is_empty(),
+                        widgets::button_secondary_widget(
+                            ui,
+                            i18n::tr("上传并绑定商标…", "Upload Logo…"),
+                        ),
+                    )
+                    .clicked()
+                {
+                    *ctx.upload_brand_rule = Some(ctx.new_brand_keyword.clone());
+                }
+            });
+        });
     });
 
     ui.add_space(8.0);
@@ -734,9 +1006,15 @@ fn show_workflow_section(
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(if i18n::is_en() {
-                    format!("Local visual watermark index: {watermark_records} records")
+                    format!(
+                        "Local visual watermark index: {} records",
+                        ctx.watermark_records
+                    )
                 } else {
-                    format!("本地水印视觉指纹库：已登记 {watermark_records} 条作品")
+                    format!(
+                        "本地水印视觉指纹库：已登记 {} 条作品",
+                        ctx.watermark_records
+                    )
                 })
                 .size(11.0)
                 .color(p.muted),
@@ -744,24 +1022,24 @@ fn show_workflow_section(
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .add_enabled(
-                        watermark_records > 0,
+                        ctx.watermark_records > 0,
                         egui::Button::new(
                             RichText::new(i18n::tr("清空指纹库", "Clear Index"))
                                 .size(11.0)
-                                .color(if watermark_records > 0 {
+                                .color(if ctx.watermark_records > 0 {
                                     p.red
                                 } else {
                                     p.muted
                                 }),
                         )
-                        .fill(if watermark_records > 0 {
+                        .fill(if ctx.watermark_records > 0 {
                             widgets::color_soft(p.red, if p.dark { 26 } else { 18 })
                         } else {
                             p.surface_soft
                         })
                         .stroke(Stroke::new(
                             1.0,
-                            if watermark_records > 0 {
+                            if ctx.watermark_records > 0 {
                                 widgets::color_soft(p.red, 95)
                             } else {
                                 p.border
@@ -771,7 +1049,7 @@ fn show_workflow_section(
                     )
                     .clicked()
                 {
-                    *clear_watermark_index = true;
+                    *ctx.clear_watermark_index = true;
                 }
             });
         });
@@ -786,10 +1064,10 @@ fn show_api_section(
 ) {
     section_heading(
         ui,
-        i18n::tr("本地只读 HTTP API", "Local Read-Only HTTP API"),
+        i18n::tr("本地插件双向 HTTP API", "Local Plugin HTTP API"),
         i18n::tr(
-            "仅监听 127.0.0.1，供本地脚本、自动化工作流或外部看板读取当前打开目录的元数据。",
-            "Binds strictly to 127.0.0.1 for local scripts and automation tools to query open folders.",
+            "仅监听 127.0.0.1，支持外部本地/线上 AI 插件读取目录与当前选区，并安全回写选片评分、角标与标签注解（绝不修改原图）。",
+            "Loopback-only API for local/cloud AI plugins to read metadata & selection and post non-destructive scores/badges/tags.",
         ),
         p,
     );
@@ -797,10 +1075,22 @@ fn show_api_section(
         ui.checkbox(
             &mut draft.api_enabled,
             RichText::new(i18n::tr(
-                "启用仅限 127.0.0.1 的只读元数据接口",
-                "Enable read-only metadata API on 127.0.0.1",
+                "启用仅限 127.0.0.1 的本地插件接口",
+                "Enable local plugin HTTP API on 127.0.0.1",
             ))
             .size(12.0),
+        );
+        ui.add_space(4.0);
+        ui.add_enabled(
+            draft.api_enabled,
+            egui::Checkbox::new(
+                &mut draft.api_allow_annotations,
+                RichText::new(i18n::tr(
+                    "允许外部插件回写评分、选片状态与标签注解（POST /v1/annotations）",
+                    "Allow plugins to post scores, cull status & tags (POST /v1/annotations)",
+                ))
+                .size(11.5),
+            ),
         );
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -896,7 +1186,7 @@ fn show_api_section(
         ui.add_space(4.0);
         let preview_port = ctx.api_port.unwrap_or(draft.api_port);
         let preview_cmd = format!(
-            "curl -H \"Authorization: Bearer {}\" http://127.0.0.1:{}/api/folders",
+            "curl -H \"Authorization: Bearer {}\" http://127.0.0.1:{}/v1/folders",
             if draft.api_token.is_empty() {
                 "<TOKEN>".to_string()
             } else {
@@ -921,6 +1211,44 @@ fn show_api_section(
                     .wrap(),
                 );
             });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(i18n::tr(
+                "支持端点：GET /v1/ping · /v1/folders · /v1/selection · /v1/files · /v1/annotations · POST/DELETE /v1/annotations",
+                "Endpoints: GET /v1/ping · /v1/folders · /v1/selection · /v1/files · /v1/annotations · POST/DELETE /v1/annotations",
+            ))
+            .size(10.0)
+            .color(p.coffee),
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(if i18n::is_en() {
+                    format!(
+                        "Stored plugin / auto-cull annotations: {}",
+                        ctx.annotation_records
+                    )
+                } else {
+                    format!("已保存的插件与自动选片注解：{} 条", ctx.annotation_records)
+                })
+                .size(11.0)
+                .color(p.muted),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        ctx.annotation_records > 0,
+                        widgets::button_secondary_widget(
+                            ui,
+                            i18n::tr("清空注解", "Clear Annotations"),
+                        ),
+                    )
+                    .clicked()
+                {
+                    *ctx.clear_annotations = true;
+                }
+            });
+        });
     });
 }
 
@@ -984,8 +1312,12 @@ fn is_settings_dirty(draft: &settings::Settings, saved: &settings::Settings) -> 
         || draft.backup != saved.backup
         || draft.quarantine_folder != saved.quarantine_folder
         || draft.watermark_folder != saved.watermark_folder
+        || draft.frame_folder != saved.frame_folder
+        || draft.frame_style != saved.frame_style
+        || draft.frame_logo != saved.frame_logo
         || draft.watermark_robust != saved.watermark_robust
         || draft.api_enabled != saved.api_enabled
+        || draft.api_allow_annotations != saved.api_allow_annotations
         || draft.api_port != saved.api_port
         || draft.api_token != saved.api_token
 }

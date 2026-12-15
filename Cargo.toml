@@ -13,6 +13,7 @@ keywords = ["exif", "metadata", "photo", "egui", "desktop"]
 categories = ["multimedia::images", "gui"]
 
 [dependencies]
+ab_glyph = "0.2"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 eframe = "0.37"

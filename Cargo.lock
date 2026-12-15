@@ -1140,6 +1140,7 @@ dependencies = [
 name = "exif-studio"
 version = "0.2.0"
 dependencies = [
+ "ab_glyph",
  "chrono",
  "dirs",
  "eframe",

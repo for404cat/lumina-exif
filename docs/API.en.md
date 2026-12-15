@@ -2,7 +2,7 @@
 
 [简体中文](API.md) | English
 
-The app includes an optional, loopback-only, read-only HTTP API for local scripts, plugins or AI agents that need to query the folders currently open in the app. It is disabled by default.
+The app includes an optional, loopback-only local plugin HTTP API (`lumina-plugin/1`) for scripts, local ONNX/Ollama inference services, or cloud AI culling plugins to query open folders, active selection, and metadata—and optionally write back non-destructive scores, pick/maybe/reject statuses, badges, and tags. Disabled by default.
 
 ## Enabling
 
@@ -20,7 +20,8 @@ curl -H "Authorization: Bearer $EXIF_STUDIO_TOKEN" \
 
 - Binds only to `127.0.0.1`; no LAN listener.
 - Every request must carry `Authorization: Bearer <token>`. Token comparison is constant-time.
-- Only `GET` is accepted. There is no writing, deletion, thumbnail, file-content or command execution endpoint.
+- Accepts only `GET` plus `POST / DELETE /v1/annotations`. **Never modifies, overwrites, or deletes original media files**, and exposes no shell/command execution.
+- Annotation writes are gated by the Settings toggle ("Allow plugins to post scores, cull status & tags"), require every `path` to match an open tab, and cap payloads at 4 MB.
 - `/v1/file` requires an exact path match against files in an open tab. It cannot read arbitrary paths, and there is no directory traversal entry point.
 - CORS is disabled. Responses include `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - On Unix, the config file is written with `0600`. Windows uses the user config directory without extra ACLs; local programs with the same user permissions can still read the token.
@@ -31,11 +32,39 @@ This API is for trusted local processes, not the public internet. Never reverse-
 
 ### `GET /v1/ping`
 
-Returns the app name and version.
+Returns app name, version, protocol identifier, and live capability flags.
 
 ```json
-{"ok":true,"name":"Exif Studio","version":"0.1.0"}
+{
+  "ok": true,
+  "name": "Lumina EXIF",
+  "version": "0.2.0",
+  "protocol": "lumina-plugin/1",
+  "capabilities": {
+    "read_metadata": true,
+    "read_selection": true,
+    "read_annotations": true,
+    "write_annotations": true,
+    "modify_original_files": false
+  }
+}
 ```
+
+### `GET /v1/selection`
+
+Returns the active tab folder and currently selected files so plugins can run AI culling or tagging directly on the active selection.
+
+### `GET /v1/annotations[?source=...]`
+
+Lists stored auto-cull and plugin annotations, optionally filtered by `source`.
+
+### `POST /v1/annotations`
+
+Upserts one or many non-destructive annotations (`status`: `pick` | `maybe` | `reject`, `score`: `0..=10`, `badges`, `tags`, `note`) which appear immediately as grid badges and detail pills.
+
+### `DELETE /v1/annotations[?path=... | ?source=...]`
+
+Clears annotations by file path, plugin `source`, or all entries.
 
 ### `GET /v1/folders`
 

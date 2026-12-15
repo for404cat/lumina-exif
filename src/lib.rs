@@ -1,9 +1,11 @@
+pub mod annotations;
 pub mod api;
 pub mod app;
 pub mod cache;
 pub mod catalog;
 pub mod details;
 pub mod exif_io;
+pub mod frame_watermark;
 pub mod i18n;
 pub mod map_picker;
 pub mod metacache;

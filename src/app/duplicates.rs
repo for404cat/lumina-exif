@@ -65,6 +65,7 @@ impl ExifStudioApp {
         let mut restart = false;
         let mut cancel = false;
         let mut start_analysis = false;
+        let mut run_auto_cull = false;
         let mut page_target: Option<usize> = None;
         let mut autoload = false;
         let mut quarantine_all = false;
@@ -187,6 +188,20 @@ impl ExifStudioApp {
                         }
                     } else if ui.button(i18n::tr("重新分析", "Re-analyze")).clicked() {
                         restart = true;
+                    }
+                    if tab.vision_report.is_some()
+                        && widgets::btn_tinted(
+                            ui,
+                            i18n::tr("基础自动选片", "Basic Auto-Cull"),
+                            p.ice,
+                        )
+                        .hover_tip(i18n::tr(
+                            "零依赖纯 Rust 质检：基于 5-ROI 锐度、高光/暗部裁切与连拍分组，自动标出推荐/疑似糊片/过曝/欠曝（与外部 AI 插件共用注解层，不删原图）",
+                            "Zero-dep quality cull: marks burst picks, soft focus, and clipped highlights/shadows into the shared annotation layer",
+                        ))
+                        .clicked()
+                    {
+                        run_auto_cull = true;
                     }
                     if let Some(report) = &tab.vision_report
                         && !report.groups.is_empty()
@@ -725,6 +740,9 @@ impl ExifStudioApp {
         }
         if cancel {
             self.cancel_vision(tab);
+        }
+        if run_auto_cull {
+            self.run_basic_auto_cull(tab);
         }
         if restart {
             tab.duplicates_page = 0;

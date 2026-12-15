@@ -1,17 +1,21 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
+use std::io::Read;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
+use crate::annotations::{AnnotationStore, PhotoAnnotation};
 use crate::model::{MediaEntry, MediaKind, format_datetime};
 
 const DEFAULT_LIMIT: usize = 200;
 const MAX_LIMIT: usize = 1000;
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Serialize)]
 pub struct ApiFile {
@@ -37,10 +41,19 @@ pub struct ApiFile {
     pub fps: Option<f64>,
     pub duration_secs: Option<f64>,
     pub read_error: Option<String>,
+    pub selected: bool,
+    pub favorite: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotation: Option<PhotoAnnotation>,
 }
 
 impl ApiFile {
-    pub(crate) fn from_entry(entry: &MediaEntry) -> Self {
+    pub(crate) fn from_entry(
+        entry: &MediaEntry,
+        selected: bool,
+        favorite: bool,
+        annotation: Option<PhotoAnnotation>,
+    ) -> Self {
         let image = entry.image.as_ref();
         let video = entry.video.as_ref();
         ApiFile {
@@ -75,6 +88,9 @@ impl ApiFile {
             fps: video.and_then(|v| v.fps),
             duration_secs: video.and_then(|v| v.duration_secs),
             read_error: entry.read_error.clone(),
+            selected,
+            favorite,
+            annotation,
         }
     }
 }
@@ -84,6 +100,7 @@ pub struct ApiFolder {
     pub id: u64,
     pub path: String,
     pub scanning: bool,
+    pub active: bool,
     pub files: Vec<ApiFile>,
 }
 
@@ -92,7 +109,15 @@ struct ApiFolderSummary {
     id: u64,
     path: String,
     scanning: bool,
+    active: bool,
     file_count: usize,
+}
+
+#[derive(Clone, Serialize)]
+struct ApiSelection {
+    folder_id: Option<u64>,
+    folder_path: Option<String>,
+    selected: Vec<ApiFile>,
 }
 
 #[derive(Default)]
@@ -120,9 +145,39 @@ impl ApiRegistry {
                 id: folder.id,
                 path: folder.path.clone(),
                 scanning: folder.scanning,
+                active: folder.active,
                 file_count: folder.files.len(),
             })
             .collect()
+    }
+
+    fn selection(&self, annotations: &AnnotationStore) -> ApiSelection {
+        let guard = self
+            .folders
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(active) = guard.iter().find(|f| f.active) else {
+            return ApiSelection {
+                folder_id: None,
+                folder_path: None,
+                selected: Vec::new(),
+            };
+        };
+        let selected = active
+            .files
+            .iter()
+            .filter(|f| f.selected)
+            .cloned()
+            .map(|mut f| {
+                f.annotation = annotations.get(Path::new(&f.path));
+                f
+            })
+            .collect();
+        ApiSelection {
+            folder_id: Some(active.id),
+            folder_path: Some(active.path.clone()),
+            selected,
+        }
     }
 
     fn files(
@@ -132,6 +187,7 @@ impl ApiRegistry {
         kind: Option<&str>,
         limit: usize,
         offset: usize,
+        annotations: &AnnotationStore,
     ) -> Option<(usize, Vec<ApiFile>)> {
         let guard = self
             .folders
@@ -160,11 +216,19 @@ impl ApiRegistry {
             }
         }
         let total = matched.len();
-        let files = matched.into_iter().skip(offset).take(limit).collect();
+        let files = matched
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|mut f| {
+                f.annotation = annotations.get(Path::new(&f.path));
+                f
+            })
+            .collect();
         Some((total, files))
     }
 
-    fn file(&self, path: &str) -> Option<ApiFile> {
+    fn file(&self, path: &str, annotations: &AnnotationStore) -> Option<ApiFile> {
         let guard = self
             .folders
             .read()
@@ -172,8 +236,32 @@ impl ApiRegistry {
         guard
             .iter()
             .flat_map(|folder| folder.files.iter())
-            .find(|file| file.path == path)
+            .find(|file| same_path_str(&file.path, path))
             .cloned()
+            .map(|mut f| {
+                f.annotation = annotations.get(Path::new(&f.path));
+                f
+            })
+    }
+
+    fn contains_path(&self, path: &str) -> bool {
+        let guard = self
+            .folders
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .iter()
+            .flat_map(|folder| folder.files.iter())
+            .any(|file| same_path_str(&file.path, path))
+    }
+}
+
+fn same_path_str(left: &str, right: &str) -> bool {
+    if cfg!(windows) {
+        left.replace('/', "\\")
+            .eq_ignore_ascii_case(&right.replace('/', "\\"))
+    } else {
+        left == right
     }
 }
 
@@ -192,14 +280,39 @@ fn matches_query(file: &ApiFile, needle: &str) -> bool {
             .unwrap_or(false)
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AnnotationPostBody {
+    Wrapped { items: Vec<PhotoAnnotation> },
+    List(Vec<PhotoAnnotation>),
+    Single(PhotoAnnotation),
+}
+
+impl AnnotationPostBody {
+    fn into_vec(self) -> Vec<PhotoAnnotation> {
+        match self {
+            Self::Wrapped { items } => items,
+            Self::List(items) => items,
+            Self::Single(item) => vec![item],
+        }
+    }
+}
+
 pub struct ApiServer {
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
     pub port: u16,
+    pub allow_annotations_write: bool,
 }
 
 impl ApiServer {
-    pub fn start(port: u16, token: String, registry: Arc<ApiRegistry>) -> Result<Self, String> {
+    pub fn start(
+        port: u16,
+        token: String,
+        allow_annotations_write: bool,
+        registry: Arc<ApiRegistry>,
+        annotations: Arc<AnnotationStore>,
+    ) -> Result<Self, String> {
         let server = Server::http(("127.0.0.1", port))
             .map_err(|error| format!("无法监听 127.0.0.1:{port}：{error}"))?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -209,7 +322,13 @@ impl ApiServer {
             .spawn(move || {
                 while !thread_stop.load(Ordering::Relaxed) {
                     match server.recv_timeout(Duration::from_millis(250)) {
-                        Ok(Some(request)) => handle_request(request, &token, &registry),
+                        Ok(Some(request)) => handle_request(
+                            request,
+                            &token,
+                            allow_annotations_write,
+                            &registry,
+                            &annotations,
+                        ),
                         Ok(None) => {}
                         Err(_) => break,
                     }
@@ -220,6 +339,7 @@ impl ApiServer {
             stop,
             join: Some(join),
             port,
+            allow_annotations_write,
         })
     }
 }
@@ -233,11 +353,13 @@ impl Drop for ApiServer {
     }
 }
 
-fn handle_request(request: Request, token: &str, registry: &ApiRegistry) {
-    if !request.method().eq(&Method::Get) {
-        respond_json(request, 405, &serde_json::json!({"error": "只支持 GET"}));
-        return;
-    }
+fn handle_request(
+    mut request: Request,
+    token: &str,
+    allow_write: bool,
+    registry: &ApiRegistry,
+    annotations: &AnnotationStore,
+) {
     if !authorized(&request, token) {
         let response = Response::from_string("{\"error\":\"unauthorized\"}")
             .with_status_code(StatusCode(401))
@@ -250,23 +372,37 @@ fn handle_request(request: Request, token: &str, registry: &ApiRegistry) {
         return;
     }
 
+    let method = request.method().clone();
     let (path, query) = split_url(request.url());
-    match path {
-        "/v1/ping" => respond_json(
+    let path = path.to_string();
+
+    match (method, path.as_str()) {
+        (Method::Get, "/v1/ping") => respond_json(
             request,
             200,
             &serde_json::json!({
                 "ok": true,
                 "name": "Lumina EXIF",
                 "version": env!("CARGO_PKG_VERSION"),
+                "protocol": "lumina-plugin/1",
+                "capabilities": {
+                    "read_metadata": true,
+                    "read_selection": true,
+                    "read_annotations": true,
+                    "write_annotations": allow_write,
+                    "modify_original_files": false
+                }
             }),
         ),
-        "/v1/folders" => respond_json(
+        (Method::Get, "/v1/folders") => respond_json(
             request,
             200,
             &serde_json::json!({"folders": registry.summaries()}),
         ),
-        "/v1/files" => {
+        (Method::Get, "/v1/selection") => {
+            respond_json(request, 200, &registry.selection(annotations))
+        }
+        (Method::Get, "/v1/files") => {
             let folder = query.get("folder").and_then(|value| value.parse().ok());
             let kind = query
                 .get("kind")
@@ -282,7 +418,7 @@ fn handle_request(request: Request, token: &str, registry: &ApiRegistry) {
                 .get("offset")
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(0);
-            match registry.files(folder, &text, kind.as_deref(), limit, offset) {
+            match registry.files(folder, &text, kind.as_deref(), limit, offset, annotations) {
                 Some((total, files)) => respond_json(
                     request,
                     200,
@@ -291,8 +427,8 @@ fn handle_request(request: Request, token: &str, registry: &ApiRegistry) {
                 None => respond_json(request, 404, &serde_json::json!({"error": "文件夹不存在"})),
             }
         }
-        "/v1/file" => {
-            let Some(path) = query.get("path") else {
+        (Method::Get, "/v1/file") => {
+            let Some(file_path) = query.get("path") else {
                 respond_json(
                     request,
                     400,
@@ -300,7 +436,7 @@ fn handle_request(request: Request, token: &str, registry: &ApiRegistry) {
                 );
                 return;
             };
-            match registry.file(path) {
+            match registry.file(file_path, annotations) {
                 Some(file) => respond_json(request, 200, &serde_json::json!({"file": file})),
                 None => respond_json(
                     request,
@@ -309,8 +445,119 @@ fn handle_request(request: Request, token: &str, registry: &ApiRegistry) {
                 ),
             }
         }
-        _ => respond_json(request, 404, &serde_json::json!({"error": "未知接口"})),
+        (Method::Get, "/v1/annotations") => {
+            let source = query.get("source").map(String::as_str);
+            let items = annotations.list(source);
+            respond_json(
+                request,
+                200,
+                &serde_json::json!({
+                    "total": items.len(),
+                    "items": items
+                }),
+            );
+        }
+        (Method::Post, "/v1/annotations") => {
+            if !allow_write {
+                respond_json(
+                    request,
+                    403,
+                    &serde_json::json!({"error": "插件注解写入未启用（请在设置 → 本地 API 开启）"}),
+                );
+                return;
+            }
+            let body = match read_limited_body(&mut request, MAX_BODY_BYTES) {
+                Ok(bytes) => bytes,
+                Err(msg) => {
+                    respond_json(request, 413, &serde_json::json!({"error": msg}));
+                    return;
+                }
+            };
+            let parsed: AnnotationPostBody = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(err) => {
+                    respond_json(
+                        request,
+                        400,
+                        &serde_json::json!({"error": format!("JSON 解析失败：{err}")}),
+                    );
+                    return;
+                }
+            };
+            let incoming = parsed.into_vec();
+            let mut valid = Vec::with_capacity(incoming.len());
+            let mut rejected = 0usize;
+            for item in incoming {
+                if registry.contains_path(&item.path) {
+                    valid.push(item);
+                } else {
+                    rejected += 1;
+                }
+            }
+            let accepted = annotations.upsert_many(valid);
+            if accepted > 0 {
+                annotations.save();
+            }
+            respond_json(
+                request,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "accepted": accepted,
+                    "rejected": rejected
+                }),
+            );
+        }
+        (Method::Delete, "/v1/annotations") => {
+            if !allow_write {
+                respond_json(
+                    request,
+                    403,
+                    &serde_json::json!({"error": "插件注解写入未启用（请在设置 → 本地 API 开启）"}),
+                );
+                return;
+            }
+            let removed = if let Some(file_path) = query.get("path") {
+                usize::from(annotations.remove_by_path(Path::new(file_path)))
+            } else if let Some(source) = query.get("source") {
+                annotations.clear_source(source)
+            } else {
+                annotations.clear_all()
+            };
+            annotations.save();
+            respond_json(
+                request,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "removed": removed
+                }),
+            );
+        }
+        (Method::Get | Method::Post | Method::Delete, _) => {
+            respond_json(request, 404, &serde_json::json!({"error": "未知接口"}));
+        }
+        _ => respond_json(
+            request,
+            405,
+            &serde_json::json!({"error": "仅支持 GET / POST / DELETE"}),
+        ),
     }
+}
+
+fn read_limited_body(request: &mut Request, limit: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let mut reader = request.as_reader().take((limit + 1) as u64);
+    reader
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取请求体失败：{e}"))?;
+    if buf.len() > limit {
+        return Err(format!(
+            "请求体超出上限（最大 {} MB）",
+            limit / (1024 * 1024)
+        ));
+    }
+    Ok(buf)
 }
 
 fn authorized(request: &Request, token: &str) -> bool {
@@ -444,5 +691,20 @@ mod tests {
         assert_eq!(token.len(), 64);
         assert!(token.chars().all(|value| value.is_ascii_hexdigit()));
         assert_ne!(token, generate_token());
+    }
+
+    #[test]
+    fn parses_all_annotation_post_shapes() {
+        let single: AnnotationPostBody = serde_json::from_str(
+            r#"{"path":"D:/p/a.jpg","source":"ollama","status":"pick","score":9.1,"badges":["构图佳"]}"#,
+        )
+        .unwrap();
+        assert_eq!(single.into_vec().len(), 1);
+
+        let wrapped: AnnotationPostBody = serde_json::from_str(
+            r#"{"items":[{"path":"D:/p/a.jpg","source":"onnx","status":"reject","badges":["闭眼"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(wrapped.into_vec().len(), 1);
     }
 }

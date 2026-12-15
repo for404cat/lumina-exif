@@ -5,6 +5,7 @@ use eframe::egui::{
     RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
 };
 
+use crate::annotations::CullStatus;
 use crate::exif_io;
 use crate::i18n;
 use crate::map_picker::{self, MapPickerTarget};
@@ -101,6 +102,32 @@ impl ExifStudioApp {
                 }
             });
         });
+        if let Some(ann) = self.annotations.get(&entry.path) {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                if let Some(status) = ann.status {
+                    let col = match status {
+                        CullStatus::Pick => p.green,
+                        CullStatus::Maybe => p.amber,
+                        CullStatus::Reject => p.red,
+                    };
+                    widgets::pill(ui, status.label(), col);
+                }
+                if let Some(score) = ann.score {
+                    widgets::pill(ui, &format!("★ {score:.1}"), p.ice);
+                }
+                for badge in &ann.badges {
+                    widgets::pill(ui, badge, p.coffee);
+                }
+                let tip = match &ann.note {
+                    Some(n) => format!("{} · {n}", ann.source),
+                    None => ann.source.clone(),
+                };
+                ui.label(RichText::new(&ann.source).size(10.0).color(p.coffee))
+                    .hover_tip(tip);
+            });
+        }
         if let Some(error) = &entry.read_error {
             ui.add_space(5.0);
             ui.add(
@@ -374,6 +401,7 @@ impl ExifStudioApp {
         let show_raw = self.settings.show_raw_tags;
         let mut copy = false;
         let mut watermark = false;
+        let mut open_frame = false;
         let mut extract_template = false;
         ui.horizontal(|ui| {
             ui.label(
@@ -396,6 +424,15 @@ impl ExifStudioApp {
                         .clicked()
                     {
                         watermark = true;
+                    }
+                    if widgets::btn_ghost(ui, i18n::tr("画框水印", "Frame"))
+                        .hover_tip(i18n::tr(
+                            "读取 EXIF 自动生成自定义商标参数画框（支持明暗双水印）",
+                            "Generate EXIF parameter frame with custom brand/private logos",
+                        ))
+                        .clicked()
+                    {
+                        open_frame = true;
                     }
                     if is_writable_extension(&entry.ext)
                         && widgets::btn_tinted(
@@ -573,6 +610,9 @@ impl ExifStudioApp {
                 entry.path.clone(),
                 self.settings.watermark_folder.clone(),
             ));
+        }
+        if open_frame {
+            self.open_frame_dialog(tab, vec![entry.path.clone()]);
         }
         if extract_template {
             match exif_io::read_editable(&entry.path) {
@@ -1156,6 +1196,7 @@ impl ExifStudioApp {
         let mut star_all: Option<bool> = None;
         let mut clear_multi = false;
         let mut open_batch_map = false;
+        let mut open_batch_frame = false;
         let mut backup = self.settings.backup;
 
         ScrollArea::vertical()
@@ -1220,6 +1261,15 @@ impl ExifStudioApp {
                         if widgets::btn_ghost(ui, i18n::tr("★ 批量星标", "★ Star All")).clicked()
                         {
                             star_all = Some(true);
+                        }
+                        if widgets::btn_tinted(ui, i18n::tr("批量画框出图", "Batch Frame"), p.ice)
+                            .hover_tip(i18n::tr(
+                                "按各自真实 EXIF 批量生成自定义商标参数画框",
+                                "Batch generate EXIF frames with logos for selected images",
+                            ))
+                            .clicked()
+                        {
+                            open_batch_frame = true;
                         }
                     });
                 });
@@ -1842,6 +1892,24 @@ impl ExifStudioApp {
                 MapPickerTarget::BatchEdit { tab_id: tab.id },
                 tab.batch_map.clone(),
             );
+        }
+        if open_batch_frame {
+            let image_paths: Vec<PathBuf> = selected_entries
+                .iter()
+                .filter(|e| e.kind == MediaKind::Image)
+                .map(|e| e.path.clone())
+                .collect();
+            if image_paths.is_empty() {
+                self.set_toast(
+                    ToastKind::Info,
+                    i18n::tr(
+                        "所选文件中没有支持画框导出的图片",
+                        "No image files selected for framing",
+                    ),
+                );
+            } else {
+                self.open_frame_dialog(tab, image_paths);
+            }
         }
         if clear_multi {
             if let Some(primary) = tab.selected.clone() {

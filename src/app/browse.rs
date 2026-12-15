@@ -7,6 +7,7 @@ use eframe::egui::{
     ProgressBar, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
 };
 
+use crate::annotations::{CullStatus, PhotoAnnotation};
 use crate::i18n;
 use crate::model::{MediaEntry, MediaKind};
 use crate::settings::PhotoSort;
@@ -439,6 +440,7 @@ impl ExifStudioApp {
                                 let favorite = ratings.is_favorite(&entry.path, is_auto);
                                 let auto_badge =
                                     is_auto && ratings.manual_state(&entry.path) != Some(false);
+                                let annotation = self.annotations.get(&entry.path);
                                 let outcome = photo_tile(
                                     ui,
                                     entry,
@@ -448,6 +450,7 @@ impl ExifStudioApp {
                                     multi_mode,
                                     favorite,
                                     auto_badge,
+                                    annotation.as_ref(),
                                     cell_width,
                                     image_height,
                                 );
@@ -675,6 +678,7 @@ pub(super) fn photo_tile(
     multi_mode: bool,
     favorite: bool,
     auto_badge: bool,
+    annotation: Option<&PhotoAnnotation>,
     width: f32,
     image_height: f32,
 ) -> TileOutcome {
@@ -828,6 +832,51 @@ pub(super) fn photo_tile(
                 FontId::proportional(9.5),
                 p.amber,
             );
+        }
+
+        // 右下角插件 / 基础自动选片注解小胶囊（例如 "推荐 8.7" / "闭眼" / "疑似糊片"）
+        if let Some(ann) = annotation
+            && (ann.status.is_some() || !ann.badges.is_empty())
+        {
+            let tag_color = match ann.status {
+                Some(CullStatus::Pick) => p.green,
+                Some(CullStatus::Maybe) => p.amber,
+                Some(CullStatus::Reject) => p.red,
+                None => p.ice,
+            };
+            let label = if let Some(first) = ann.badges.first() {
+                widgets::truncate(first, 6)
+            } else if let Some(status) = ann.status {
+                status.label().to_string()
+            } else {
+                String::new()
+            };
+            if !label.is_empty() {
+                let bw = (label.chars().count() as f32 * 9.5 + 14.0)
+                    .clamp(32.0, (image_rect.width() - 10.0).max(32.0));
+                let tag_rect = Rect::from_min_size(
+                    image_rect.right_bottom() + Vec2::new(-bw - 5.0, -20.0),
+                    Vec2::new(bw, 16.0),
+                );
+                ui.painter().rect_filled(
+                    tag_rect,
+                    6,
+                    Color32::from_rgba_unmultiplied(12, 16, 24, 205),
+                );
+                ui.painter().rect_stroke(
+                    tag_rect,
+                    6,
+                    Stroke::new(0.8, widgets::color_soft(tag_color, 150)),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    tag_rect.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::proportional(9.0),
+                    tag_color,
+                );
+            }
         }
 
         // 右上星标按钮

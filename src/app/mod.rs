@@ -20,11 +20,15 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Frame, Id, Margin, Ui};
 
+use crate::annotations::AnnotationStore;
 use crate::api::{ApiFile, ApiFolder, ApiRegistry, ApiServer};
 use crate::cache::CacheStore;
 use crate::catalog::RatingCatalog;
 use crate::details::{self, DetailsService};
 use crate::exif_io;
+use crate::frame_watermark::{
+    self, FrameExportOutcome, FrameMetadata, FrameRenderOptions, FrameStyle,
+};
 use crate::i18n::{self, Language};
 use crate::map_picker::{
     self, MapModalAction, MapPickerModal, MapPickerTarget, MapService, MapViewState,
@@ -115,6 +119,36 @@ pub(super) enum WatermarkOutcome {
     Extracted(Option<Recognition>),
 }
 
+pub(super) struct FrameExportReport {
+    pub exported: Vec<FrameExportOutcome>,
+    pub failed: usize,
+    pub last_error: Option<String>,
+}
+
+pub(super) struct FrameWatermarkDialog {
+    pub tab_id: u64,
+    pub targets: Vec<PathBuf>,
+    pub primary_path: PathBuf,
+    pub meta: FrameMetadata,
+    pub folder: String,
+    pub style: FrameStyle,
+    pub show_lens: bool,
+    pub show_date: bool,
+    pub custom_tagline: String,
+    pub only_private_logo: bool,
+    pub embed_invisible: bool,
+    pub invisible_text: String,
+    pub invisible_passphrase: String,
+    pub preview_dirty: bool,
+    pub preview_busy: bool,
+    pub preview_rx: Option<Receiver<Result<egui::ColorImage, String>>>,
+    pub preview_texture: Option<egui::TextureHandle>,
+    pub export_busy: bool,
+    pub export_rx: Option<Receiver<FrameExportReport>>,
+    pub message: Option<(bool, String)>,
+    pub last_output: Option<PathBuf>,
+}
+
 #[derive(Default)]
 pub(super) struct PreviewState {
     pub path: Option<PathBuf>,
@@ -156,6 +190,8 @@ pub struct ExifStudioApp {
     folder_picker: Option<FolderPicker>,
     detail_loader: DetailsService,
     pub(super) ratings: RatingCatalog,
+    pub(super) annotations: Arc<AnnotationStore>,
+    annotations_seen_rev: u64,
     watermark_index: WatermarkIndex,
     pub(super) vision_cache: Arc<VisionCache>,
     pub(super) thumbs: ImageService,
@@ -176,8 +212,10 @@ pub struct ExifStudioApp {
     pub(super) settings: Settings,
     pub(super) settings_draft: Settings,
     settings_section: SettingsSection,
+    pub(super) settings_brand_keyword: String,
     pub(super) show_settings: bool,
     pub(super) watermark_dialog: Option<WatermarkDialog>,
+    pub(super) frame_dialog: Option<FrameWatermarkDialog>,
     pub(super) pending_open_video: Option<PathBuf>,
     pub(super) pending_quarantine: Option<QuarantineRequest>,
     pub(super) pending_delete: Option<DeleteRequest>,
@@ -235,6 +273,8 @@ impl ExifStudioApp {
         let workers = image_worker_count();
         let settings_draft = settings.clone();
         let ratings = RatingCatalog::load();
+        let annotations = AnnotationStore::load();
+        let annotations_seen_rev = annotations.revision();
         let watermark_index = WatermarkIndex::load();
         let vision_cache = Arc::new(VisionCache::load(vision_cache_path(&cache_root)));
         let mut app = Self {
@@ -245,6 +285,8 @@ impl ExifStudioApp {
             folder_picker: None,
             detail_loader: DetailsService::new(),
             ratings,
+            annotations,
+            annotations_seen_rev,
             watermark_index,
             vision_cache,
             thumbs: ImageService::new("exif-thumbnails", workers, cache.clone()),
@@ -265,8 +307,10 @@ impl ExifStudioApp {
             settings,
             settings_draft,
             settings_section: SettingsSection::General,
+            settings_brand_keyword: String::new(),
             show_settings: false,
             watermark_dialog: None,
+            frame_dialog: None,
             pending_open_video: None,
             pending_quarantine: None,
             pending_delete: None,
@@ -1031,6 +1075,7 @@ impl ExifStudioApp {
         let hidden_subfolders = self.settings.hide_output_subfolders.then_some((
             self.settings.quarantine_folder.as_str(),
             self.settings.watermark_folder.as_str(),
+            self.settings.frame_folder.as_str(),
         ));
 
         for tab in &mut self.tabs {
@@ -1544,6 +1589,7 @@ impl ExifStudioApp {
             .is_some_and(|t| t.lightbox.is_some());
         self.show_settings
             || self.watermark_dialog.is_some()
+            || self.frame_dialog.is_some()
             || self.pending_action.is_some()
             || self.pending_open_video.is_some()
             || self.pending_quarantine.is_some()
@@ -1587,6 +1633,8 @@ impl ExifStudioApp {
             self.pending_open_video = None;
         } else if self.pending_action.is_some() {
             self.pending_action = None;
+        } else if self.frame_dialog.is_some() {
+            self.frame_dialog = None;
         } else if self.watermark_dialog.is_some() {
             self.watermark_dialog = None;
         } else if self.show_settings {
@@ -1648,7 +1696,9 @@ impl ExifStudioApp {
         match ApiServer::start(
             self.settings.api_port,
             self.settings.api_token.clone(),
+            self.settings.api_allow_annotations,
             self.api_registry.clone(),
+            self.annotations.clone(),
         ) {
             Ok(server) => {
                 self.api_server = Some(server);
@@ -1666,11 +1716,28 @@ impl ExifStudioApp {
     fn api_folders(&self) -> Vec<ApiFolder> {
         self.tabs
             .iter()
-            .map(|tab| ApiFolder {
-                id: tab.id,
-                path: tab.folder.to_string_lossy().into_owned(),
-                scanning: tab.scanning,
-                files: tab.entries.iter().map(ApiFile::from_entry).collect(),
+            .enumerate()
+            .map(|(idx, tab)| {
+                let is_active = self.active == Some(idx);
+                let auto_pref = tab.vision_report.as_ref().map(|r| &r.preferred);
+                ApiFolder {
+                    id: tab.id,
+                    path: tab.folder.to_string_lossy().into_owned(),
+                    scanning: tab.scanning,
+                    active: is_active,
+                    files: tab
+                        .entries
+                        .iter()
+                        .map(|entry| {
+                            let selected = tab.selected_set.contains(&entry.path)
+                                || tab.selected.as_deref() == Some(entry.path.as_path());
+                            let is_auto = auto_pref.is_some_and(|set| set.contains(&entry.path));
+                            let favorite = self.ratings.is_favorite(&entry.path, is_auto);
+                            let annotation = self.annotations.get(&entry.path);
+                            ApiFile::from_entry(entry, selected, favorite, annotation)
+                        })
+                        .collect(),
+                }
             })
             .collect()
     }
@@ -1725,6 +1792,7 @@ impl ExifStudioApp {
 
         let previous = self.settings.clone();
         let api_changed = previous.api_enabled != next.api_enabled
+            || previous.api_allow_annotations != next.api_allow_annotations
             || previous.api_port != next.api_port
             || previous.api_token != next.api_token;
         let api_retry = next.api_enabled && self.api_server.is_none();
@@ -1768,6 +1836,7 @@ impl ExifStudioApp {
             || previous.hide_output_subfolders != self.settings.hide_output_subfolders
             || previous.quarantine_folder != self.settings.quarantine_folder
             || previous.watermark_folder != self.settings.watermark_folder
+            || previous.frame_folder != self.settings.frame_folder
         {
             for tab in &mut self.tabs {
                 tab.filter_dirty = true;
@@ -1988,6 +2057,365 @@ impl ExifStudioApp {
         ctx.request_repaint();
     }
 
+    pub(super) fn open_frame_dialog(&mut self, tab: &FolderTab, targets: Vec<PathBuf>) {
+        let Some(primary_path) = targets.first().cloned() else {
+            return;
+        };
+        let meta = tab
+            .entry_by_path(&primary_path)
+            .map(FrameMetadata::from_entry)
+            .unwrap_or_else(|| FrameMetadata::from_path(&primary_path));
+        self.frame_dialog = Some(FrameWatermarkDialog {
+            tab_id: tab.id,
+            targets,
+            primary_path,
+            meta,
+            folder: self.settings.frame_folder.clone(),
+            style: self.settings.frame_style,
+            show_lens: true,
+            show_date: true,
+            custom_tagline: String::new(),
+            only_private_logo: self.settings.frame_logo.only_private_logo,
+            embed_invisible: false,
+            invisible_text: String::new(),
+            invisible_passphrase: String::new(),
+            preview_dirty: true,
+            preview_busy: false,
+            preview_rx: None,
+            preview_texture: None,
+            export_busy: false,
+            export_rx: None,
+            message: None,
+            last_output: None,
+        });
+    }
+
+    pub(super) fn start_frame_preview(&mut self) {
+        let logo_base = self.settings.frame_logo.clone();
+        let Some(dialog) = self.frame_dialog.as_mut() else {
+            return;
+        };
+        if dialog.preview_busy {
+            return;
+        }
+        dialog.preview_dirty = false;
+        dialog.preview_busy = true;
+        let source = dialog.primary_path.clone();
+        let meta = dialog.meta.clone();
+        let mut logo = logo_base;
+        logo.only_private_logo = dialog.only_private_logo;
+        let opts = FrameRenderOptions {
+            style: dialog.style,
+            show_lens: dialog.show_lens,
+            show_date: dialog.show_date,
+            custom_tagline: dialog.custom_tagline.clone(),
+            logo,
+            ..FrameRenderOptions::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        dialog.preview_rx = Some(rx);
+        std::thread::Builder::new()
+            .name("exif-frame-preview".to_string())
+            .spawn(move || {
+                let res = frame_watermark::render_preview(&source, &meta, &opts, 900).map(|rgba| {
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+                });
+                let _ = tx.send(res);
+            })
+            .expect("无法启动画框预览线程");
+    }
+
+    pub(super) fn start_frame_export(&mut self, batch: bool) {
+        let logo_base = self.settings.frame_logo.clone();
+        let robust = self.settings.watermark_robust;
+        let batch_threads = self.settings.batch_write_threads;
+        let Some(dialog) = self.frame_dialog.as_mut() else {
+            return;
+        };
+        if dialog.export_busy {
+            return;
+        }
+        let folder = match watermark::validate_folder_name(&dialog.folder) {
+            Ok(f) => f,
+            Err(err) => {
+                dialog.message = Some((false, err));
+                return;
+            }
+        };
+        dialog.folder = folder.clone();
+        let mut settings_dirty = false;
+        if self.settings.frame_folder != folder {
+            self.settings.frame_folder = folder.clone();
+            self.settings_draft.frame_folder = folder.clone();
+            settings_dirty = true;
+        }
+        if self.settings.frame_style != dialog.style {
+            self.settings.frame_style = dialog.style;
+            self.settings_draft.frame_style = dialog.style;
+            settings_dirty = true;
+        }
+        if self.settings.frame_logo.only_private_logo != dialog.only_private_logo {
+            self.settings.frame_logo.only_private_logo = dialog.only_private_logo;
+            self.settings_draft.frame_logo.only_private_logo = dialog.only_private_logo;
+            settings_dirty = true;
+        }
+        if settings_dirty {
+            self.settings.save();
+        }
+
+        let mut logo = logo_base;
+        logo.only_private_logo = dialog.only_private_logo;
+        let opts = FrameRenderOptions {
+            style: dialog.style,
+            show_lens: dialog.show_lens,
+            show_date: dialog.show_date,
+            custom_tagline: dialog.custom_tagline.clone(),
+            logo,
+            embed_invisible_text: if dialog.embed_invisible {
+                dialog.invisible_text.clone()
+            } else {
+                String::new()
+            },
+            embed_invisible_passphrase: if dialog.embed_invisible {
+                dialog.invisible_passphrase.clone()
+            } else {
+                String::new()
+            },
+            embed_robust: robust,
+        };
+        let paths = if batch {
+            dialog.targets.clone()
+        } else {
+            vec![dialog.primary_path.clone()]
+        };
+        let primary_meta = dialog.meta.clone();
+        let (tx, rx) = mpsc::channel();
+        dialog.export_busy = true;
+        dialog.export_rx = Some(rx);
+        dialog.message = None;
+
+        std::thread::Builder::new()
+            .name("exif-frame-export".to_string())
+            .spawn(move || {
+                let workers = if batch_threads > 0 {
+                    batch_threads.clamp(1, 16).min(paths.len()).max(1)
+                } else {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .min(6)
+                        .min(paths.len())
+                        .max(1)
+                };
+                let chunk_size = paths.len().div_ceil(workers);
+                let mut exported = Vec::new();
+                let mut failed = 0usize;
+                let mut last_error = None;
+
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for chunk in paths.chunks(chunk_size) {
+                        let folder_ref = &folder;
+                        let opts_ref = &opts;
+                        let primary_meta_ref = &primary_meta;
+                        let single_mode = paths.len() == 1;
+                        handles.push(scope.spawn(move || {
+                            let mut ok_list = Vec::new();
+                            let mut fail_count = 0usize;
+                            let mut err_msg = None;
+                            for path in chunk {
+                                let meta = if single_mode {
+                                    primary_meta_ref.clone()
+                                } else {
+                                    FrameMetadata::from_path(path)
+                                };
+                                match frame_watermark::export_framed(
+                                    path, folder_ref, &meta, opts_ref,
+                                ) {
+                                    Ok(out) => ok_list.push(out),
+                                    Err(e) => {
+                                        fail_count += 1;
+                                        err_msg = Some(e);
+                                    }
+                                }
+                            }
+                            (ok_list, fail_count, err_msg)
+                        }));
+                    }
+                    for h in handles {
+                        if let Ok((ok_list, f_cnt, err)) = h.join() {
+                            exported.extend(ok_list);
+                            failed += f_cnt;
+                            if err.is_some() {
+                                last_error = err;
+                            }
+                        }
+                    }
+                });
+
+                let _ = tx.send(FrameExportReport {
+                    exported,
+                    failed,
+                    last_error,
+                });
+            })
+            .expect("无法启动画框导出线程");
+    }
+
+    fn poll_frame_dialog(&mut self, ctx: &egui::Context) {
+        let mut preview_result = None;
+        let mut export_result = None;
+        if let Some(dialog) = self.frame_dialog.as_mut() {
+            if let Some(rx) = dialog.preview_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        preview_result = Some(res);
+                        dialog.preview_busy = false;
+                        dialog.preview_rx = None;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        dialog.preview_busy = false;
+                        dialog.preview_rx = None;
+                    }
+                }
+            }
+            if let Some(rx) = dialog.export_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        export_result = Some(res);
+                        dialog.export_busy = false;
+                        dialog.export_rx = None;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        dialog.export_busy = false;
+                        dialog.export_rx = None;
+                    }
+                }
+            }
+        }
+
+        if let Some(res) = preview_result {
+            if let Some(dialog) = self.frame_dialog.as_mut() {
+                match res {
+                    Ok(color) => {
+                        dialog.preview_texture = Some(ctx.load_texture(
+                            "frame-watermark-preview",
+                            color,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                    Err(err) => {
+                        dialog.message = Some((false, err));
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+
+        if let Some(report) = export_result {
+            let mut new_paths = Vec::new();
+            let mut tab_id = 0u64;
+            for item in report.exported {
+                if let Some(rec) = item.invisible_record {
+                    self.watermark_index.add(rec);
+                }
+                new_paths.push(item.path);
+            }
+            self.watermark_index.save();
+            if let Some(dialog) = self.frame_dialog.as_mut() {
+                tab_id = dialog.tab_id;
+                if let Some(first) = new_paths.first() {
+                    dialog.last_output = Some(first.clone());
+                }
+                if report.failed == 0 {
+                    dialog.message = Some((
+                        true,
+                        if i18n::is_en() {
+                            format!("Exported {} framed image(s)", new_paths.len())
+                        } else {
+                            format!("已成功生成 {} 张画框出图", new_paths.len())
+                        },
+                    ));
+                } else {
+                    dialog.message = Some((
+                        false,
+                        if i18n::is_en() {
+                            format!(
+                                "Exported {}, {} failed ({})",
+                                new_paths.len(),
+                                report.failed,
+                                report.last_error.unwrap_or_default()
+                            )
+                        } else {
+                            format!(
+                                "成功 {} 张，失败 {} 张（{}）",
+                                new_paths.len(),
+                                report.failed,
+                                report.last_error.unwrap_or_default()
+                            )
+                        },
+                    ));
+                }
+            }
+            for p in &new_paths {
+                self.register_watermark_output(tab_id, p);
+            }
+            ctx.request_repaint();
+        }
+
+        let need_preview = self
+            .frame_dialog
+            .as_ref()
+            .is_some_and(|d| d.preview_dirty && !d.preview_busy);
+        if need_preview {
+            self.start_frame_preview();
+        }
+    }
+
+    pub(super) fn run_basic_auto_cull(&mut self, tab: &FolderTab) {
+        let Some(report) = tab.vision_report.as_ref() else {
+            self.set_toast(
+                ToastKind::Info,
+                i18n::tr(
+                    "请先运行视觉分析后再执行基础自动选片",
+                    "Run visual analysis first before auto-culling",
+                ),
+            );
+            return;
+        };
+        let items = report.build_auto_cull_annotations();
+        let mut picks = 0usize;
+        let mut maybes = 0usize;
+        let mut rejects = 0usize;
+        for item in &items {
+            match item.status {
+                Some(crate::annotations::CullStatus::Pick) => picks += 1,
+                Some(crate::annotations::CullStatus::Maybe) => maybes += 1,
+                Some(crate::annotations::CullStatus::Reject) => rejects += 1,
+                None => {}
+            }
+        }
+        self.annotations.clear_source("builtin:auto-cull");
+        self.annotations.upsert_many(items);
+        self.annotations.save();
+        self.api_dirty = true;
+        self.set_toast(
+            ToastKind::Success,
+            if i18n::is_en() {
+                format!(
+                    "Auto-cull complete: {picks} picks · {maybes} maybe · {rejects} rejects (non-destructive)"
+                )
+            } else {
+                format!(
+                    "基础自动选片完成：推荐 {picks} 张 · 待定 {maybes} 张 · 疑似废片 {rejects} 张（仅标注解，不删文件）"
+                )
+            },
+        );
+    }
+
     fn register_watermark_output(&mut self, tab_id: u64, path: &Path) {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
             return;
@@ -2043,6 +2471,7 @@ impl ExifStudioApp {
             let hidden = self.settings.hide_output_subfolders.then_some((
                 self.settings.quarantine_folder.as_str(),
                 self.settings.watermark_folder.as_str(),
+                self.settings.frame_folder.as_str(),
             ));
             refresh_filter(tab, &self.ratings, self.settings.photo_sort, hidden);
         }
@@ -2111,6 +2540,7 @@ impl Drop for ExifStudioApp {
         self.meta_cache.save();
         self.vision_cache.save();
         self.watermark_index.save();
+        self.annotations.save();
         self.settings.save();
     }
 }
@@ -2134,7 +2564,14 @@ impl eframe::App for ExifStudioApp {
         self.poll_details(&ctx);
         self.poll_vision(&ctx);
         self.poll_watermark(&ctx);
+        self.poll_frame_dialog(&ctx);
         self.poll_images(&ctx);
+        let cur_ann_rev = self.annotations.revision();
+        if cur_ann_rev != self.annotations_seen_rev {
+            self.annotations_seen_rev = cur_ann_rev;
+            self.api_dirty = true;
+            ctx.request_repaint();
+        }
         if let Some(geo_res) = self.map_service.poll(&ctx)
             && let Some(modal) = self.map_modal.as_mut()
         {
@@ -2182,6 +2619,7 @@ impl eframe::App for ExifStudioApp {
 
         let non_lightbox_modal = self.show_settings
             || self.watermark_dialog.is_some()
+            || self.frame_dialog.is_some()
             || self.pending_action.is_some()
             || self.pending_open_video.is_some()
             || self.pending_quarantine.is_some()
@@ -2198,6 +2636,7 @@ impl eframe::App for ExifStudioApp {
 
         self.show_settings_window(&ctx);
         self.show_watermark_dialog(&ctx);
+        self.show_frame_dialog(&ctx);
         self.show_unsaved_dialog(&ctx);
         self.show_external_open_dialog(&ctx);
         self.show_quarantine_dialog(&ctx);
@@ -2258,6 +2697,10 @@ impl eframe::App for ExifStudioApp {
                 .watermark_dialog
                 .as_ref()
                 .is_some_and(|dialog| dialog.busy)
+            || self
+                .frame_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.preview_busy || dialog.export_busy)
             || self.folder_picker.is_some()
             || !self.thumb_pending.is_empty()
             || !self.thumb_ready.is_empty()

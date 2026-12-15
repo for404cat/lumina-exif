@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use image::{DynamicImage, GenericImageView, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 
+use crate::annotations::{CullStatus, PhotoAnnotation};
 use crate::i18n;
 use crate::model::{MediaEntry, MediaKind, path_key};
 
@@ -167,6 +168,12 @@ pub struct VisualFeatures {
     pub contrast: f32,
     /// Fraction of pixels near black/white clipping (0..=1).
     pub clipped: f32,
+    /// Fraction of pixels clipped to highlight white (y >= 248).
+    #[serde(default)]
+    pub highlight_clip: f32,
+    /// Fraction of pixels crushed to shadow black (y <= 7).
+    #[serde(default)]
+    pub shadow_clip: f32,
     /// Summary quality score (0..=1).
     pub quality: f32,
 }
@@ -291,6 +298,89 @@ impl VisionReport {
             .collect();
         let total = self.total.saturating_sub(removed.len());
         build_report(remaining, self.failed, total, self.sensitivity)
+    }
+
+    /// 零依赖纯 Rust 基础自动选片：结合连拍优选、5-ROI 光学锐度与高光/暗部裁切比例，
+    /// 生成与外部 AI 插件统一格式的 `PhotoAnnotation` 建议（绝不修改任何原文件）。
+    pub fn build_auto_cull_annotations(&self) -> Vec<PhotoAnnotation> {
+        let mut group_non_best: HashSet<&Path> = HashSet::new();
+        for group in &self.groups {
+            for item in &group.items {
+                if item.path != group.preferred {
+                    group_non_best.insert(item.path.as_path());
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(self.fingerprints.len());
+        for (path, fp) in self.fingerprints.iter() {
+            let f = &fp.features;
+            let score = ((f.preference_score(fp.size) * 10.0) as f32).clamp(0.0, 10.0);
+            let mut badges: Vec<String> = Vec::new();
+            let mut tags: Vec<String> = Vec::new();
+            let mut status: Option<CullStatus> = None;
+
+            let is_blur = f.sharpness < 0.14 && f.contrast > 0.04;
+            let is_over = f.highlight_clip > 0.22 || f.brightness > 0.90;
+            let is_under = f.shadow_clip > 0.35 || f.brightness < 0.08;
+
+            if self.preferred.contains(path) {
+                status = Some(CullStatus::Pick);
+                badges.push(i18n::tr("连拍最佳", "Burst Best").to_string());
+                tags.push("burst-best".to_string());
+            } else if group_non_best.contains(path.as_path()) {
+                status = Some(CullStatus::Reject);
+                badges.push(i18n::tr("连拍次选", "Burst Alt").to_string());
+                tags.push("burst-alt".to_string());
+            }
+
+            if is_blur {
+                if status != Some(CullStatus::Pick) {
+                    status = Some(CullStatus::Reject);
+                }
+                badges.push(i18n::tr("疑似糊片", "Soft Focus").to_string());
+                tags.push("blurry".to_string());
+            }
+            if is_over {
+                if status.is_none() {
+                    status = Some(CullStatus::Maybe);
+                }
+                badges.push(i18n::tr("疑似过曝", "Overexposed").to_string());
+                tags.push("overexposed".to_string());
+            } else if is_under {
+                if status.is_none() {
+                    status = Some(CullStatus::Maybe);
+                }
+                badges.push(i18n::tr("疑似欠曝", "Underexposed").to_string());
+                tags.push("underexposed".to_string());
+            }
+
+            if status.is_none() && f.sharpness >= 0.42 && f.exposure_score() >= 0.55 {
+                status = Some(CullStatus::Pick);
+                badges.push(i18n::tr("画质优秀", "Sharp Pick").to_string());
+                tags.push("sharp".to_string());
+            }
+
+            if status.is_some() || !badges.is_empty() {
+                out.push(PhotoAnnotation {
+                    path: path.to_string_lossy().into_owned(),
+                    source: "builtin:auto-cull".to_string(),
+                    status,
+                    score: Some((score * 10.0).round() / 10.0),
+                    badges,
+                    tags,
+                    note: Some(format!(
+                        "锐度 {:.0}% · 曝光 {:.0}% · 高光裁切 {:.0}% · 暗部死黑 {:.0}%",
+                        f.sharpness * 100.0,
+                        f.exposure_score() * 100.0,
+                        f.highlight_clip * 100.0,
+                        f.shadow_clip * 100.0,
+                    )),
+                    updated_at: 0,
+                });
+            }
+        }
+        out
     }
 }
 
@@ -572,6 +662,8 @@ pub fn fingerprint_image(image: &DynamicImage, width: u32, height: u32) -> Visua
     let mut sum_y = 0.0f64;
     let mut sum_y2 = 0.0f64;
     let mut clipped = 0usize;
+    let mut hi_clip = 0usize;
+    let mut lo_clip = 0usize;
     for (idx, pixel) in small32.pixels().enumerate() {
         let r = pixel[0] as f32;
         let g = pixel[1] as f32;
@@ -584,6 +676,11 @@ pub fn fingerprint_image(image: &DynamicImage, width: u32, height: u32) -> Visua
         if y <= 5.0 || y >= 250.0 {
             clipped += 1;
         }
+        if y >= 248.0 {
+            hi_clip += 1;
+        } else if y <= 7.0 {
+            lo_clip += 1;
+        }
     }
     let count = (32 * 32) as f64;
     let mean_y = sum_y / count;
@@ -591,6 +688,8 @@ pub fn fingerprint_image(image: &DynamicImage, width: u32, height: u32) -> Visua
     let brightness = (mean_y / 255.0) as f32;
     let contrast = (variance_y.sqrt() / 255.0) as f32;
     let clipped_ratio = (clipped as f64 / count) as f32;
+    let highlight_clip = (hi_clip as f64 / count) as f32;
+    let shadow_clip = (lo_clip as f64 / count) as f32;
 
     // 3. Separable 2D DCT pHash (64-bit).
     let phash = phash_32x32(&luma32);
@@ -621,6 +720,8 @@ pub fn fingerprint_image(image: &DynamicImage, width: u32, height: u32) -> Visua
         brightness,
         contrast,
         clipped: clipped_ratio,
+        highlight_clip,
+        shadow_clip,
         quality: 0.0,
     };
     features.quality = features.preference_score(0) as f32;

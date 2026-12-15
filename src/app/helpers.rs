@@ -106,7 +106,13 @@ pub fn entry_time_seconds(entry: &MediaEntry) -> i64 {
         .unwrap_or(i64::MIN)
 }
 
-fn path_in_hidden_subfolder(path: &Path, root: &Path, quarantine: &str, watermark: &str) -> bool {
+fn path_in_hidden_subfolder(
+    path: &Path,
+    root: &Path,
+    quarantine: &str,
+    watermark: &str,
+    framed: &str,
+) -> bool {
     let Ok(rel) = path.strip_prefix(root) else {
         return false;
     };
@@ -119,9 +125,11 @@ fn path_in_hidden_subfolder(path: &Path, root: &Path, quarantine: &str, watermar
             let matches_hidden = if cfg!(windows) {
                 (!quarantine.is_empty() && text.eq_ignore_ascii_case(quarantine))
                     || (!watermark.is_empty() && text.eq_ignore_ascii_case(watermark))
+                    || (!framed.is_empty() && text.eq_ignore_ascii_case(framed))
             } else {
                 (!quarantine.is_empty() && text == quarantine)
                     || (!watermark.is_empty() && text == watermark)
+                    || (!framed.is_empty() && text == framed)
             };
             if matches_hidden {
                 return true;
@@ -154,7 +162,7 @@ pub fn refresh_filter(
     tab: &mut FolderTab,
     ratings: &RatingCatalog,
     sort: PhotoSort,
-    hidden_subfolders: Option<(&str, &str)>,
+    hidden_subfolders: Option<(&str, &str, &str)>,
 ) {
     let query = tab.search.trim().to_lowercase();
     let root = tab.folder.clone();
@@ -163,8 +171,8 @@ pub fn refresh_filter(
         .iter()
         .enumerate()
         .filter(|(_, entry)| {
-            if let Some((quarantine, watermark)) = hidden_subfolders
-                && path_in_hidden_subfolder(&entry.path, &root, quarantine, watermark)
+            if let Some((quarantine, watermark, framed)) = hidden_subfolders
+                && path_in_hidden_subfolder(&entry.path, &root, quarantine, watermark, framed)
             {
                 return false;
             }
@@ -1736,25 +1744,36 @@ mod tests {
             Path::new("D:/photos/_exif_studio_duplicates/a.jpg"),
             root,
             "_exif_studio_duplicates",
-            "watermarked"
+            "watermarked",
+            "framed"
         ));
         assert!(path_in_hidden_subfolder(
             Path::new("D:/photos/trip/watermarked/b.png"),
             root,
             "_exif_studio_duplicates",
-            "watermarked"
+            "watermarked",
+            "framed"
+        ));
+        assert!(path_in_hidden_subfolder(
+            Path::new("D:/photos/framed/d.jpg"),
+            root,
+            "_exif_studio_duplicates",
+            "watermarked",
+            "framed"
         ));
         assert!(!path_in_hidden_subfolder(
             Path::new("D:/photos/watermarked.png"),
             root,
             "_exif_studio_duplicates",
-            "watermarked"
+            "watermarked",
+            "framed"
         ));
         assert!(!path_in_hidden_subfolder(
             Path::new("D:/photos/trip/c.jpg"),
             root,
             "_exif_studio_duplicates",
-            "watermarked"
+            "watermarked",
+            "framed"
         ));
     }
 }
