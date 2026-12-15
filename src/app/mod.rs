@@ -27,7 +27,8 @@ use crate::catalog::RatingCatalog;
 use crate::details::{self, DetailsService};
 use crate::exif_io;
 use crate::frame_watermark::{
-    self, FrameExportOutcome, FrameMetadata, FrameRenderOptions, FrameStyle,
+    self, DualWatermarkFormat, FrameExportOutcome, FrameMetadata, FrameOutputResolution,
+    FrameRenderOptions, FrameStyle,
 };
 use crate::i18n::{self, Language};
 use crate::map_picker::{
@@ -136,7 +137,9 @@ pub(super) struct FrameWatermarkDialog {
     pub show_date: bool,
     pub custom_tagline: String,
     pub only_private_logo: bool,
+    pub output_resolution: FrameOutputResolution,
     pub embed_invisible: bool,
+    pub dual_format: DualWatermarkFormat,
     pub invisible_text: String,
     pub invisible_passphrase: String,
     pub preview_dirty: bool,
@@ -2078,7 +2081,9 @@ impl ExifStudioApp {
             show_date: true,
             custom_tagline: String::new(),
             only_private_logo: self.settings.frame_logo.only_private_logo,
+            output_resolution: FrameOutputResolution::Original,
             embed_invisible: false,
+            dual_format: DualWatermarkFormat::LightJpeg,
             invisible_text: String::new(),
             invisible_passphrase: String::new(),
             preview_dirty: true,
@@ -2174,6 +2179,8 @@ impl ExifStudioApp {
             show_date: dialog.show_date,
             custom_tagline: dialog.custom_tagline.clone(),
             logo,
+            output_resolution: dialog.output_resolution,
+            dual_format: dialog.dual_format,
             embed_invisible_text: if dialog.embed_invisible {
                 dialog.invisible_text.clone()
             } else {
@@ -2333,12 +2340,21 @@ impl ExifStudioApp {
                     dialog.last_output = Some(first.clone());
                 }
                 if report.failed == 0 {
+                    let total_bytes: u64 = new_paths
+                        .iter()
+                        .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                        .sum();
+                    let size_hint = if total_bytes > 0 {
+                        format!(" ({})", crate::model::format_bytes(total_bytes))
+                    } else {
+                        String::new()
+                    };
                     dialog.message = Some((
                         true,
                         if i18n::is_en() {
-                            format!("Exported {} framed image(s)", new_paths.len())
+                            format!("Exported {} framed image(s){size_hint}", new_paths.len())
                         } else {
-                            format!("已成功生成 {} 张画框出图", new_paths.len())
+                            format!("已成功生成 {} 张画框出图{size_hint}", new_paths.len())
                         },
                     ));
                 } else {

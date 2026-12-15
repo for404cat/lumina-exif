@@ -166,6 +166,57 @@ impl FrameMetadata {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrameOutputResolution {
+    /// 保持原图完整像素，不做缩放
+    #[default]
+    Original,
+    /// 长边上限 3840px（超清画质兼顾体积）
+    Uhd4K,
+    /// 长边上限 2560px（适合微信 / QQ / 社媒分享）
+    Social2K,
+}
+
+impl FrameOutputResolution {
+    pub const ALL: [Self; 3] = [Self::Original, Self::Uhd4K, Self::Social2K];
+
+    pub fn max_edge(self) -> Option<u32> {
+        match self {
+            Self::Original => None,
+            Self::Uhd4K => Some(3840),
+            Self::Social2K => Some(2560),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => i18n::tr("原图尺寸", "Original"),
+            Self::Uhd4K => i18n::tr("4K (3840)", "4K (3840px)"),
+            Self::Social2K => i18n::tr("社交高清 (2560)", "Social (2560px)"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DualWatermarkFormat {
+    /// 无损 PNG（写入 64×64 像素 LSB + 多尺度视觉指纹，可离线无索引提取，但原图体积较大）
+    #[default]
+    LosslessPng,
+    /// 轻量 JPEG（写入本机 v2 抗裁剪/抗转发/抗调色视觉指纹索引，体积轻巧适合分享）
+    LightJpeg,
+}
+
+impl DualWatermarkFormat {
+    pub const ALL: [Self; 2] = [Self::LightJpeg, Self::LosslessPng];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LightJpeg => i18n::tr("轻量 JPEG（视觉指纹）", "Light JPEG (Fingerprint)"),
+            Self::LosslessPng => i18n::tr("无损 PNG（LSB + 指纹）", "Lossless PNG (LSB)"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FrameRenderOptions {
     pub style: FrameStyle,
@@ -173,6 +224,8 @@ pub struct FrameRenderOptions {
     pub show_date: bool,
     pub custom_tagline: String,
     pub logo: FrameLogoSettings,
+    pub output_resolution: FrameOutputResolution,
+    pub dual_format: DualWatermarkFormat,
     /// 可选：导出画框时同步嵌入 v2 抗裁剪/抗二创隐写暗水印
     pub embed_invisible_text: String,
     pub embed_invisible_passphrase: String,
@@ -187,6 +240,8 @@ impl Default for FrameRenderOptions {
             show_date: true,
             custom_tagline: String::new(),
             logo: FrameLogoSettings::default(),
+            output_resolution: FrameOutputResolution::Original,
+            dual_format: DualWatermarkFormat::LosslessPng,
             embed_invisible_text: String::new(),
             embed_invisible_passphrase: String::new(),
             embed_robust: true,
@@ -465,7 +520,7 @@ pub fn render_preview(
     Ok(render_frame_image(&scaled, meta, options))
 }
 
-/// 完整导出：渲染全分辨率 EXIF 画框，并可选同步嵌入 v2 抗裁剪/抗调色隐写暗水印。
+/// 完整导出：按所选分辨率渲染 EXIF 画框，并可选同步嵌入 v2 明暗双水印（无损 PNG LSB 或轻量 JPEG 视觉指纹）。
 pub fn export_framed(
     source: &Path,
     folder: &str,
@@ -474,9 +529,21 @@ pub fn export_framed(
 ) -> Result<FrameExportOutcome, String> {
     let embed_text = options.embed_invisible_text.trim();
     let wants_invisible = !embed_text.is_empty();
-    let output = default_frame_output_path(source, folder, wants_invisible)?;
+    let as_png = wants_invisible && options.dual_format == DualWatermarkFormat::LosslessPng;
+    let output = default_frame_output_path(source, folder, as_png)?;
     let orientation = crate::exif_io::read_image_info(source).0.orientation;
-    let img = apply_orientation(decode_image(source)?, orientation).to_rgba8();
+    let decoded = apply_orientation(decode_image(source)?, orientation);
+    let img = match options.output_resolution.max_edge() {
+        Some(limit) if decoded.width().max(decoded.height()) > limit => {
+            let ratio = limit as f32 / decoded.width().max(decoded.height()) as f32;
+            let nw = (decoded.width() as f32 * ratio).round().max(1.0) as u32;
+            let nh = (decoded.height() as f32 * ratio).round().max(1.0) as u32;
+            decoded
+                .resize_exact(nw, nh, FilterType::Lanczos3)
+                .to_rgba8()
+        }
+        _ => decoded.to_rgba8(),
+    };
     let framed = render_frame_image(&img, meta, options);
 
     let Some(parent) = output.parent() else {
@@ -484,24 +551,15 @@ pub fn export_framed(
     };
     fs::create_dir_all(parent).map_err(|e| format!("无法创建输出目录：{e}"))?;
 
-    if wants_invisible {
-        let raw_tmp = output.with_extension(format!("raw-tmp-{}.png", std::process::id()));
-        let write_res = DynamicImage::ImageRgba8(framed)
-            .save_with_format(&raw_tmp, ImageFormat::Png)
-            .map_err(|e| format!("无法写入画框缓存 PNG：{e}"));
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&raw_tmp);
-            return Err(err);
-        }
-        let embed_res = watermark::embed_with_options(
-            &raw_tmp,
+    if as_png {
+        let outcome = watermark::embed_rgba_to_file(
+            framed,
+            source,
             &output,
             embed_text,
             &options.embed_invisible_passphrase,
             options.embed_robust,
-        );
-        let _ = fs::remove_file(&raw_tmp);
-        let outcome = embed_res?;
+        )?;
         copy_exif_orientation_reset(source, &output);
         Ok(FrameExportOutcome {
             path: outcome.path,
@@ -511,8 +569,8 @@ pub fn export_framed(
         let tmp = output.with_extension(format!("tmp-{}", std::process::id()));
         let res = (|| -> Result<(), String> {
             let mut file = File::create(&tmp).map_err(|e| format!("无法创建输出文件：{e}"))?;
-            let rgb = DynamicImage::ImageRgba8(framed).to_rgb8();
-            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 95);
+            let rgb = DynamicImage::ImageRgba8(framed.clone()).to_rgb8();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 92);
             encoder
                 .encode_image(&rgb)
                 .map_err(|e| format!("写入 JPEG 失败：{e}"))?;
@@ -524,9 +582,20 @@ pub fn export_framed(
             return Err(err);
         }
         copy_exif_orientation_reset(source, &output);
+        let invisible_record = if wants_invisible {
+            Some(watermark::register_visual_fingerprint_for_rgba(
+                &framed,
+                &output,
+                embed_text,
+                &options.embed_invisible_passphrase,
+                options.embed_robust,
+            )?)
+        } else {
+            None
+        };
         Ok(FrameExportOutcome {
             path: output,
-            invisible_record: None,
+            invisible_record,
         })
     }
 }
@@ -1653,5 +1722,31 @@ mod tests {
                 .as_deref(),
             Some("Lumina Dual Watermark")
         );
+
+        // 验证轻量 JPEG 双水印 + 社交高清分辨率档位：产出 .jpg 且视觉指纹可直接溯源
+        let light_opts = FrameRenderOptions {
+            style: FrameStyle::BlurCard,
+            output_resolution: FrameOutputResolution::Social2K,
+            dual_format: DualWatermarkFormat::LightJpeg,
+            embed_invisible_text: "Lumina Light Dual".to_string(),
+            embed_invisible_passphrase: String::new(),
+            embed_robust: true,
+            ..FrameRenderOptions::default()
+        };
+        let light_out = export_framed(&source, "framed", &meta, &light_opts).unwrap();
+        assert_eq!(
+            light_out.path.extension().and_then(|e| e.to_str()),
+            Some("jpg")
+        );
+        let rec = light_out
+            .invisible_record
+            .expect("should produce visual fingerprint");
+        let matched = watermark::recognize(&light_out.path, "", &[rec]).unwrap();
+        match matched {
+            Some(watermark::Recognition::Visual(hit)) => {
+                assert_eq!(hit, "Lumina Light Dual");
+            }
+            other => panic!("expected Visual recognition hit, got {other:?}"),
+        }
     }
 }

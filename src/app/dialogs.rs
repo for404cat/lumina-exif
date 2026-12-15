@@ -7,7 +7,9 @@ use eframe::egui::{
     ScrollArea, Sense, Stroke, TextEdit, Vec2,
 };
 
-use crate::frame_watermark::{self, BrandLogoRule, FrameStyle, ResolvedLogo};
+use crate::frame_watermark::{
+    self, BrandLogoRule, DualWatermarkFormat, FrameOutputResolution, FrameStyle, ResolvedLogo,
+};
 use crate::i18n;
 use crate::model::format_bytes;
 use crate::platform;
@@ -1114,6 +1116,29 @@ impl ExifStudioApp {
                                     }
 
                                     ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new(i18n::tr("导出分辨率", "Output Resolution"))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(p.text),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                                        for res in FrameOutputResolution::ALL {
+                                            if widgets::segment_chip(
+                                                ui,
+                                                res.label(),
+                                                dialog.output_resolution == res,
+                                            )
+                                            .clicked()
+                                            {
+                                                dialog.output_resolution = res;
+                                            }
+                                        }
+                                    });
+
+                                    ui.add_space(10.0);
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(i18n::tr(
@@ -1143,13 +1168,48 @@ impl ExifStudioApp {
                                             ui.checkbox(
                                                 &mut dialog.embed_invisible,
                                                 RichText::new(i18n::tr(
-                                                    "明暗双水印：同步嵌入 v2 抗裁剪隐写暗水印（无损 PNG）",
-                                                    "Dual Watermark: also embed v2 crop-resilient LSB (PNG)",
+                                                    "明暗双水印：同步嵌入 v2 抗裁剪/抗二创暗水印",
+                                                    "Dual Watermark: embed v2 crop-resilient watermark",
                                                 ))
                                                 .size(11.0)
                                                 .color(p.text),
                                             );
                                             if dialog.embed_invisible {
+                                                ui.add_space(5.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing =
+                                                        Vec2::new(6.0, 5.0);
+                                                    for fmt in DualWatermarkFormat::ALL {
+                                                        if widgets::segment_chip(
+                                                            ui,
+                                                            fmt.label(),
+                                                            dialog.dual_format == fmt,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            dialog.dual_format = fmt;
+                                                        }
+                                                    }
+                                                });
+                                                ui.add_space(4.0);
+                                                let fmt_tip = match dialog.dual_format {
+                                                    DualWatermarkFormat::LightJpeg => i18n::tr(
+                                                        "体积与原图相当，写入多尺度视觉指纹抗裁剪/转发溯源（推荐发微信/QQ）",
+                                                        "Compact JPEG with multi-scale visual fingerprint (best for sharing)",
+                                                    ),
+                                                    DualWatermarkFormat::LosslessPng => i18n::tr(
+                                                        "额外写入像素 LSB 支持离线提取；原图无损 PNG 体积较大，分享建议切 2560px",
+                                                        "Adds offline pixel LSB; full-res PNG is large — use 2560px for sharing",
+                                                    ),
+                                                };
+                                                ui.add(
+                                                    Label::new(
+                                                        RichText::new(fmt_tip)
+                                                            .size(10.0)
+                                                            .color(p.coffee),
+                                                    )
+                                                    .wrap(),
+                                                );
                                                 ui.add_space(5.0);
                                                 ui.add(
                                                     TextEdit::singleline(

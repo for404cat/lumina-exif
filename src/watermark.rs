@@ -1,10 +1,13 @@
 use std::fs::{self, File};
-use std::io::BufReader;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
-use image::{DynamicImage, GrayImage, ImageFormat, ImageReader, Limits, RgbaImage};
+use image::{
+    DynamicImage, ExtendedColorType, GrayImage, ImageEncoder, ImageReader, Limits, RgbaImage,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::platform;
@@ -105,6 +108,25 @@ pub fn embed_with_options(
     passphrase: &str,
     robust: bool,
 ) -> Result<EmbedOutcome, String> {
+    if output == source {
+        return Err("不会覆盖原文件，请选择另一个输出路径".to_string());
+    }
+    let orientation = crate::exif_io::read_image_info(source).0.orientation;
+    let image = apply_orientation(decode(source)?, orientation);
+    let rgba = image.to_rgba8();
+    embed_rgba_to_file(rgba, source, output, text, passphrase, robust)
+}
+
+/// 直接在内存中的 `RgbaImage` 上嵌入像素级 LSB 隐写水印、计算多尺度视觉指纹并写入瘦身 PNG，
+/// 避免画框导出场景下先落盘临时 PNG 再解码二次写盘的双倍开销。
+pub fn embed_rgba_to_file(
+    mut rgba: RgbaImage,
+    source_for_exif: &Path,
+    output: &Path,
+    text: &str,
+    passphrase: &str,
+    robust: bool,
+) -> Result<EmbedOutcome, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("水印内容不能为空".to_string());
@@ -112,13 +134,10 @@ pub fn embed_with_options(
     if text.len() > MAX_TEXT_BYTES {
         return Err(format!("水印内容过长（最多 {MAX_TEXT_BYTES} 字节）"));
     }
-    if output == source {
+    if output == source_for_exif {
         return Err("不会覆盖原文件，请选择另一个输出路径".to_string());
     }
-    let orientation = crate::exif_io::read_image_info(source).0.orientation;
-    let image = apply_orientation(decode(source)?, orientation);
-    let (width, height) = (image.width(), image.height());
-    let mut rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
 
     let v2_payload = build_payload(text.as_bytes(), VERSION_V2_TILED);
     let use_tiled = robust
@@ -141,12 +160,66 @@ pub fn embed_with_options(
         write_payload(&mut rgba, &payload, &geometry);
     }
 
-    let hashes = if robust {
-        visual_hashes_robust(&rgba)
-    } else {
-        visual_hashes(&rgba)
+    let record = build_visual_record(&rgba, output, text, passphrase, robust);
+
+    let Some(parent) = output.parent() else {
+        return Err("输出路径没有父目录".to_string());
     };
-    let record = VisualRecord {
+    fs::create_dir_all(parent).map_err(|error| format!("无法创建输出目录：{error}"))?;
+    let temporary = output.with_extension(format!("tmp-{}", std::process::id()));
+    let result = (|| -> Result<(), String> {
+        let mut file =
+            File::create(&temporary).map_err(|error| format!("无法创建水印文件：{error}"))?;
+        write_optimized_png(&rgba, &mut file)?;
+        file.sync_all()
+            .map_err(|error| format!("无法同步水印文件：{error}"))?;
+        fs::rename(&temporary, output).map_err(|error| format!("无法保存水印文件：{error}"))
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+
+    let metadata_copied = copy_metadata(source_for_exif, output);
+    Ok(EmbedOutcome {
+        path: output.to_path_buf(),
+        metadata_copied,
+        record,
+    })
+}
+
+/// 仅计算并生成 v2 抗裁剪/抗二创视觉指纹记录（供轻量 JPEG 画框直出使用，不强转大体积无损 PNG）。
+pub fn register_visual_fingerprint_for_rgba(
+    rgba: &RgbaImage,
+    output: &Path,
+    text: &str,
+    passphrase: &str,
+    robust: bool,
+) -> Result<VisualRecord, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("水印内容不能为空".to_string());
+    }
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(format!("水印内容过长（最多 {MAX_TEXT_BYTES} 字节）"));
+    }
+    Ok(build_visual_record(rgba, output, text, passphrase, robust))
+}
+
+fn build_visual_record(
+    rgba: &RgbaImage,
+    output: &Path,
+    text: &str,
+    passphrase: &str,
+    robust: bool,
+) -> VisualRecord {
+    let (width, height) = rgba.dimensions();
+    let hashes = if robust {
+        visual_hashes_robust(rgba)
+    } else {
+        visual_hashes(rgba)
+    };
+    VisualRecord {
         text: text.to_string(),
         output: output.to_path_buf(),
         width,
@@ -158,34 +231,37 @@ pub fn embed_with_options(
             seed_from(passphrase)
         },
         created_at: unix_seconds(),
-    };
-
-    let Some(parent) = output.parent() else {
-        return Err("输出路径没有父目录".to_string());
-    };
-    fs::create_dir_all(parent).map_err(|error| format!("无法创建输出目录：{error}"))?;
-    let temporary = output.with_extension(format!("tmp-{}", std::process::id()));
-    let result = (|| -> Result<(), String> {
-        let mut file =
-            File::create(&temporary).map_err(|error| format!("无法创建水印文件：{error}"))?;
-        DynamicImage::ImageRgba8(rgba)
-            .write_to(&mut file, ImageFormat::Png)
-            .map_err(|error| format!("无法写入 PNG：{error}"))?;
-        file.sync_all()
-            .map_err(|error| format!("无法同步水印文件：{error}"))?;
-        fs::rename(&temporary, output).map_err(|error| format!("无法保存水印文件：{error}"))
-    })();
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
     }
+}
 
-    let metadata_copied = copy_metadata(source, output);
-    Ok(EmbedOutcome {
-        path: output.to_path_buf(),
-        metadata_copied,
-        record,
-    })
+/// 瘦身 PNG 写入：全不透明照片自动剥离多余 Alpha 通道（存 3 通道 RGB8）并启用 Adaptive 自适应行滤波。
+fn write_optimized_png(rgba: &RgbaImage, file: &mut File) -> Result<(), String> {
+    let (width, height) = rgba.dimensions();
+    let has_alpha = rgba.pixels().any(|p| p[3] != 255);
+    let mut writer = BufWriter::new(file);
+    let encoder = PngEncoder::new_with_quality(
+        &mut writer,
+        CompressionType::Default,
+        PngFilterType::Adaptive,
+    );
+    if has_alpha {
+        encoder
+            .write_image(rgba.as_raw(), width, height, ExtendedColorType::Rgba8)
+            .map_err(|error| format!("无法写入 PNG：{error}"))?;
+    } else {
+        let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+        for px in rgba.pixels() {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+        encoder
+            .write_image(&rgb, width, height, ExtendedColorType::Rgb8)
+            .map_err(|error| format!("无法写入 PNG：{error}"))?;
+    }
+    writer
+        .flush()
+        .map_err(|error| format!("无法刷新 PNG 写入缓冲：{error}"))
 }
 
 pub fn extract(path: &Path, passphrase: &str) -> Result<Option<String>, String> {
@@ -1038,7 +1114,7 @@ fn crc32(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{ImageBuffer, Rgb};
+    use image::{ImageBuffer, ImageFormat, Rgb};
 
     fn sample_png(path: &Path) {
         let image: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_fn(240, 160, |x, y| {
