@@ -22,15 +22,25 @@
 
 ## Why Lumina EXIF?
 
-Open any local folder or NAS/SMB share directly—no import catalog, no WebView, and no account required. Scanning, thumbnails, multi-threaded batch EXIF editing, `v2` visual deduplication, 1600 px HD comparison, and watermarking all run locally (only the optional GPS map picker fetches keyless open map tiles and Nominatim geocoding on demand).
+Open any local folder or NAS/SMB share directly—no import catalog, no WebView, and no account required. Scanning, thumbnails, multi-threaded batch EXIF editing, EXIF frame watermarking, interactive GPS footprint maps, `v2` visual deduplication with basic auto-cull, 1600 px HD comparison, and crop/remix-resilient watermarking all run locally (only the optional GPS picker and footprint map fetch keyless open tiles and Nominatim geocoding on demand).
 
 | Pain Point | Typical Tools | Lumina EXIF |
 | --- | --- | --- |
-| **Huge folders & NAS shares** | Slow catalog imports, heavy Electron RAM usage | Native Rust + `egui` single binary (~20 MB); **39,496 SMB files scanned in 37.1 s** with virtualized scrolling |
+| **Huge folders & NAS shares** | Slow catalog imports, heavy Electron RAM usage | Native Rust + `egui` single binary (~22 MB); **39,496 SMB files scanned in 37.1 s** with virtualized scrolling |
 | **Batch EXIF & clock fixes** | Cryptic CLI flags or single-threaded UI freezes | Multi-select batch workbench with **multi-threaded Rust writes** (4–8× faster), `±d/h/m/s` time shift, one-click privacy scrub & templates |
-| **Visual GPS geotagging** | Typing raw coordinates or configuring paid API keys | Embedded & full-screen **5-style keyless open map picker** (Golden Dark / Dark Gray / Light Gray / OSM / Satellite + Nominatim search + disk cache) |
-| **Burst culling & dedupe** | Naive dHash false positives & blurry thumbnails | **`v2` vision engine** (SHA-256 + DCT pHash + H+V dHash + YCbCr color grid + 5-ROI sharpness) + **1600 px synchronized side-by-side compare** |
-| **Safety & privacy** | Subscriptions, cloud uploads, or silent overwrites | Zero telemetry; `.bak` backups on write; OS Recycle Bin confirmation on delete; 100% disposable local caches |
+| **Geotagging & photo footprints** | Typing raw coordinates or configuring paid API keys | Embedded & full-screen **5-style keyless open map picker**; **interactive GPS footprint map** in Statistics with auto-fit bounds and click-to-locate |
+| **Burst culling & dedupe** | Naive dHash false positives & blurry thumbnails | **`v2` vision engine + zero-dependency auto-cull** (SHA-256 + DCT pHash + H+V dHash + YCbCr color grid + 5-ROI sharpness) + **1600 px side-by-side compare** |
+| **EXIF frames & anti-theft** | Slow manual framing; fragile watermarks that break on crop or grade | **4-style EXIF frames** + **9 original SDF brand emblems** / custom & private logos + `Original / 4K / 2560px` export + **dual watermarks** (Light JPEG fingerprint or 64×64 tiled LSB PNG) |
+| **Extensible plugins & safety** | Closed-source, cloud uploads, or bloated bundled AI runtimes | Live bilingual UI & 4-pane Settings Center; optional **`lumina-plugin/1` bidirectional plugin API** for external Ollama/ONNX/cloud culling (**never touches originals**); zero telemetry |
+
+### What's New in v0.3.0
+
+- **Live Bilingual UI (EN / 简体中文) & 4-Pane Settings Center**: Switch languages live and tune scan/write threads, 1200/1600/2400 px compare ceilings, folder hiding, watermark stores, and local API options in one place.
+- **EXIF Frame Watermark (Custom Logos + Private Override)**: 4 presets (Classic White, Darkroom Gold, Blur Card, Polaroid Film) with 9 distinct original SDF emblems, one-click brand logo binding inside the preview dialog, and a global **Private Logo Only** override.
+- **Output Sizing & Dual-Watermark Modes**: Choose `Original / 4K (3840px) / Social (2560px)` plus **Light JPEG (Fingerprint)** for compact sharing or **Lossless PNG (3-channel RGB8 + 64×64 tiled LSB)** for offline archival tracing.
+- **v2 Crop- & Remix-Resilient Watermarking**: Self-synchronizing 64×64 tiled LSB + 20-anchor color-invariant structural hashes with horizontal mirror matching—surviving crops, occlusions, LUT grading, B&W filters, and JPEG recompression.
+- **Interactive Open-Map Footprints & Adaptive Analytics**: Real pan/zoom open-map canvas inside Statistics with auto-fit framing, count bubbles, bidirectional cluster focus, and clean bar fallbacks for 1–2 year archives.
+- **Zero-Dep Auto-Cull, `lumina-plugin/1` & Windows Intel Arc Stability**: Local optical pick/reject scoring, external AI annotation write-back, and default DX12 + Fifo + LowPower rendering on Windows to eliminate Vulkan/DWM flicker.
 
 > **Note**: Formerly *Exif Studio*, now renamed to **Lumina EXIF** (`for404cat/lumina-exif`). The Cargo package, executable name, and config/cache directory remain `exif-studio` for backward compatibility.
 
@@ -111,7 +121,8 @@ Disabled by default. When enabled, it listens only on `127.0.0.1` with Bearer to
 | Thumbnails/preview | JPEG, PNG, TIFF, WebP, BMP, GIF |
 | EXIF write | JPEG, PNG, TIFF, WebP, HEIC/HEIF/HIF, AVIF, JXL; actual writing depends on `little_exif` container support and failures are reported |
 | Duplicate detection | JPEG, PNG, TIFF, WebP, BMP, GIF |
-| Invisible watermark | Always writes a PNG copy; decodable JPEG, PNG, TIFF, WebP, BMP or GIF input |
+| EXIF frame watermark | Decodable JPEG, PNG, TIFF, WebP, BMP or GIF input; exports high-quality JPEG or dual-watermark PNG (`Original / 4K / 2560px`) with PNG custom logos |
+| Invisible watermark | Always writes an optimized 8-bit 3-channel RGB PNG copy (with 64×64 tiled LSB and 20-anchor visual fingerprint); decodable JPEG, PNG, TIFF, WebP, BMP or GIF input |
 | Video metadata | MP4, M4V, MOV, 3GP, 3G2; H.264/H.265 codec names, other FourCCs shown verbatim |
 | RAW | Not supported |
 
@@ -262,9 +273,9 @@ See [docs/ARCHITECTURE.en.md](docs/ARCHITECTURE.en.md) for the scan pipeline, ca
 
 - Perceptual hashing (pHash + H+V dHash) and the YCbCr color grid detect near-duplicates such as bursts, copies, exposure shifts and small crops; it is not semantic search.
 - Video is read-only; Linux/macOS posters rely on system tools or external programs (Quick Look, ffmpeg).
-- The LSB watermark is not robust against strong lossy processing, and the passphrase is not encryption.
+- Watermarking uses a two-layer design: the 64×64 tiled LSB layer survives off-center crops and local occlusions but not heavy lossy transcoding, while color grading, recompression, and reposts are matched via the local 20-anchor visual fingerprint index; passphrases scramble the bitstream and are not encryption.
 - The UI currently ships in English and Simplified Chinese; additional languages are planned.
-- The local API is a read-only snapshot refreshed at most once per second. It does not expose thumbnails or full EXIF groups.
+- File metadata served by the local plugin API (`lumina-plugin/1`) is a read-only snapshot refreshed at most once per second and does not expose thumbnails or full EXIF groups; annotation writes (`POST/DELETE /v1/annotations`) require explicit opt-in in Settings and never modify original files.
 - Low GPU usage during duplicate detection is expected: SHA-256, pHash/dHash and ROI optical sharpness run on CPU threads.
 
 ## License

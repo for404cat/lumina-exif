@@ -4,11 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Lumina EXIF（白露影像台）— 本地照片与视频元数据工作台</title>
-  <meta name="description" content="Lumina EXIF（白露影像台）用 Rust 和 egui 原生编写，直接打开本地目录或 SMB 共享即可批量编辑 EXIF、地图选点、查重挑片和查看统计。">
+  <meta name="description" content="Lumina EXIF（白露影像台）用 Rust 和 egui 原生编写，直接打开本地目录或 SMB 共享即可批量编辑 EXIF、制作 EXIF 画框与抗裁剪隐写水印、浏览互动摄影足迹地图、查重自动选片及对接外部 AI 插件。">
   <meta name="theme-color" content="#0c0f14">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Lumina EXIF（白露影像台）— 本地照片与视频元数据工作台">
-  <meta property="og:description" content="纯 Rust 原生单文件照片与视频元数据工具：多线程批量 EXIF、免 Key 开源地图选点、v2 查重与 1600px 高清对比，零遥测。">
+  <meta property="og:description" content="纯 Rust 原生单文件照片与视频元数据工作台：多线程批量 EXIF、EXIF 画框与自定义商标、v2 抗裁剪/二创隐写水印、免 Key 开源地图选点与足迹地图、v2 查重/自动选片与双向插件 API，零遥测。">
   <meta property="og:url" content="https://for404cat.github.io/lumina-exif/">
   <meta property="og:image" content="https://for404cat.github.io/lumina-exif/assets/social-preview.png">
   <meta property="og:locale" content="zh_CN">
@@ -51,7 +51,7 @@
           <div>
             <p class="meta-line">RUST · EGUI · <strong>v0.3.0</strong> · WINDOWS / LINUX / MACOS</p>
             <h1>打开文件夹就能用的<br>照片与视频元数据工作台。</h1>
-            <p class="lead">Lumina EXIF（白露影像台）是一个本地原生桌面工具，单个约 20 MB 可执行文件。直接挂载本地目录或 NAS/SMB 共享，批量改 EXIF、地图点选 GPS、连拍查重与高清对比，不导入数据库，不走 WebView，也没有任何遥测。</p>
+            <p class="lead">Lumina EXIF（白露影像台）是一个本地原生桌面工具，单个约 22 MB 可执行文件，内置中英双语与分类设置中心。直接挂载本地目录或 NAS/SMB 共享，批量改 EXIF、生成自定义商标 EXIF 画框与 v2 抗裁剪隐写水印、在开源地图浏览摄影足迹、连拍查重自动选片并通过双向插件 API 外接本地/云端 AI，不导入数据库，不走 WebView，零遥测。</p>
             <div class="hero-actions">
               <a class="btn primary" href="https://github.com/for404cat/lumina-exif/releases" target="_blank" rel="noreferrer">下载预编译包</a>
               <a class="btn" href="https://github.com/for404cat/lumina-exif" target="_blank" rel="noreferrer">查看源码</a>
@@ -97,7 +97,7 @@
             <figure class="shot-panel" data-shot-panel="stats" data-shot-href="assets/stats.webp" hidden>
               <img src="assets/stats.webp" width="1800" height="1126" loading="lazy" alt="Lumina EXIF 影像统计仪表盘">
               <figcaption class="shot-caption">
-                <div><strong>影像统计仪表盘</strong>基于当前目录元数据实时聚合年份、月度、格式与相机分布，支持一键导出 CSV / JSON 清单。</div>
+                <div><strong>影像统计与摄影足迹地图</strong>实时聚合年份、月度、器材与曝光分布，地理位置分布直接接入开源互动足迹地图，支持自动框选、双向点击定位与 CSV / JSON 导出。</div>
                 <span class="dim">Windows · 1800×1126</span>
               </figcaption>
             </figure>
@@ -123,9 +123,9 @@
         </div>
         <div class="feature-list">
           <article class="feature-item">
-            <div class="feature-num">01 / BROWSE</div>
-            <h3>多标签浏览与大图灯箱</h3>
-            <p>支持多文件夹标签页、虚拟滚动网格、连续缩放、时间轴定位与 <code>Ctrl/Shift</code> 多选；按 <code>Space</code> 进灯箱，支持鼠标侧键后退与点击空白处退出。</p>
+            <div class="feature-num">01 / BROWSE &amp; I18N</div>
+            <h3>多标签浏览、大图灯箱与中英双语</h3>
+            <p>支持多文件夹标签页、虚拟滚动网格、连续缩放、时间轴定位与 <code>Ctrl/Shift</code> 多选；内置简体中文 / English 实时切换与四栏分类设置中心，按 <code>Space</code> 进灯箱。</p>
           </article>
           <article class="feature-item">
             <div class="feature-num">02 / BATCH EXIF</div>
@@ -133,24 +133,24 @@
             <p>Rust <code>std::thread::scope</code> 并发写入 EXIF（提速 4–8×），支持 <code>±天/时/分/秒</code> 拍摄时间偏移、模板提取、一键全量隐私脱敏，写入前默认生成 <code>.bak</code> 备份。</p>
           </article>
           <article class="feature-item">
-            <div class="feature-num">03 / MAP GPS</div>
-            <h3>免 Key 五样式开源地图选点</h3>
-            <p>单图与批量编辑内嵌交互小地图，可展开全屏大地图搜索中文地名（Nominatim）或输入坐标直达；内置黑金、夜露、晨露、详图、卫星 5 种公共瓦片源并缓存到本地。</p>
+            <div class="feature-num">03 / OPEN MAP &amp; FOOTPRINTS</div>
+            <h3>开源地图选点与互动摄影足迹</h3>
+            <p>单图与批量 GPS 编辑内置 5 样式免 Key 开源地图与 Nominatim 地名检索；统计页直接接入互动摄影足迹地图，自动框选全部坐标并与右侧聚点列表双向定位。</p>
           </article>
           <article class="feature-item">
-            <div class="feature-num">04 / DEDUPE</div>
-            <h3>v2 查重与 1600px 高清对比</h3>
-            <p>结合 SHA-256 精确匹配、32×32 DCT pHash、双轴 dHash、4×4 YCbCr 色彩网格与 5-ROI 锐度评分；4 档严格度即时重聚类，双击切入 1600px 同步缩放双栏对比台。</p>
+            <div class="feature-num">04 / DEDUPE &amp; AUTO-CULL</div>
+            <h3>v2 查重、基础自动选片与 1600px 对比</h3>
+            <p>SHA-256 + 32×32 DCT pHash + 双轴 dHash + YCbCr 色彩网格 + 5-ROI 锐度；零依赖基础自动选片标记推荐/待定/废片，双击切入 1600px 同步缩放双栏对比台。</p>
           </article>
           <article class="feature-item">
-            <div class="feature-num">05 / VIDEO &amp; WATERMARK</div>
-            <h3>视频只读解析与 LSB 隐写水印</h3>
-            <p>纯 Rust 解析 MP4/MOV/3GP 容器元数据与封面，外部播放前先确认；隐写水印始终生成新 PNG 副本不改原图，并带本机视觉索引支持二次压缩识别。</p>
+            <div class="feature-num">05 / EXIF FRAMES &amp; WATERMARK</div>
+            <h3>EXIF 画框水印与 v2 抗裁剪/二创隐写</h3>
+            <p>4 套画框预设 + 9 套原创 SDF 徽章 + 一键自定义商标/仅用私有 Logo，支持 <code>原图/4K/2560px</code> 与明暗双水印（轻量 JPEG 指纹或 64×64 平铺 LSB 无损 3 通道 PNG）。</p>
           </article>
           <article class="feature-item">
-            <div class="feature-num">06 / SAFETY &amp; API</div>
-            <h3>二次确认回收站与本地只读 API</h3>
-            <p>批量清理默认移入系统回收站或安全隔离目录；可选开启仅监听 <code>127.0.0.1</code> 的 Bearer 鉴权只读 HTTP 接口，供本地脚本查询已打开目录的元数据。</p>
+            <div class="feature-num">06 / PLUGIN API &amp; SAFETY</div>
+            <h3>双向插件 API 与回收站安全保护</h3>
+            <p>批量清理默认走系统回收站或安全隔离区；可选开启 <code>127.0.0.1</code> Bearer 鉴权协议 <code>lumina-plugin/1</code>，外接本地 Ollama/ONNX 或云端 AI 回写选片角标，绝不改原图。</p>
           </article>
         </div>
       </div>
@@ -221,10 +221,10 @@
 <span class="cmd">cd</span> lumina-exif
 <span class="cmd">cargo run</span> --release -- "D:\Photos"
 
-<span class="comment"># 直接打开统计 / 查重视图，或临时指定浅色主题</span>
+<span class="comment"># 直接打开统计 / 查重视图，或临时指定浅色主题 / 英文界面（Windows 支持 --vulkan）</span>
 <span class="cmd">cargo run</span> --release -- "D:\Photos" --stats
 <span class="cmd">cargo run</span> --release -- "D:\Photos" --duplicates
-<span class="cmd">cargo run</span> --release -- "D:\Photos" --light
+<span class="cmd">cargo run</span> --release -- "D:\Photos" --light --en
 
 <span class="comment"># 生成本地测试素材（已 gitignore）与质量检查</span>
 <span class="cmd">cargo run</span> --example make_samples
@@ -247,20 +247,25 @@
           <p>仓库内整理了线程模型、状态不变量、缓存失效规则、本地 API 说明以及发布检查表。</p>
         </div>
         <div class="doc-list">
+          <a class="doc-item" href="https://github.com/for404cat/lumina-exif/blob/main/docs/PLUGINS.md" target="_blank" rel="noreferrer">
+            <span>docs/PLUGINS.md</span>
+            <h3>画框水印与插件接入指南</h3>
+            <p>自定义/私有商标、明暗双水印选型与本地/云端 AI 选片插件示例。</p>
+          </a>
+          <a class="doc-item" href="https://github.com/for404cat/lumina-exif/blob/main/docs/API.md" target="_blank" rel="noreferrer">
+            <span>docs/API.md</span>
+            <h3>本地插件 API（lumina-plugin/1）</h3>
+            <p>127.0.0.1 双向端点、选区读取、注解回写与安全边界。</p>
+          </a>
           <a class="doc-item" href="https://github.com/for404cat/lumina-exif/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noreferrer">
             <span>docs/ARCHITECTURE.md</span>
             <h3>架构与实现</h3>
-            <p>扫描流水线、缓存策略、查重算法与性能边界。</p>
+            <p>扫描流水线、缓存策略、查重/水印算法与性能边界。</p>
           </a>
           <a class="doc-item" href="https://github.com/for404cat/lumina-exif/blob/main/docs/DEVELOPMENT.md" target="_blank" rel="noreferrer">
             <span>docs/DEVELOPMENT.md</span>
             <h3>开发与维护</h3>
-            <p>调试方式、扩展格式/字段/视图与发布流程。</p>
-          </a>
-          <a class="doc-item" href="https://github.com/for404cat/lumina-exif/blob/main/docs/API.md" target="_blank" rel="noreferrer">
-            <span>docs/API.md</span>
-            <h3>本地只读 API</h3>
-            <p>127.0.0.1 端点定义、鉴权方式与安全边界。</p>
+            <p>调试方式、扩展格式/字段/视图与三端发布流程。</p>
           </a>
         </div>
       </div>

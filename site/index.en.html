@@ -4,11 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Lumina EXIF — Local-first photo and video metadata workbench</title>
-  <meta name="description" content="Lumina EXIF is a native Rust + egui metadata workbench for local folders and SMB shares: multi-threaded batch EXIF, keyless open-map GPS picker, v2 deduplication and 1600px HD compare.">
+  <meta name="description" content="Lumina EXIF is a native Rust + egui metadata workbench for local folders and SMB shares: multi-threaded batch EXIF, EXIF frame & crop-resilient watermarks, interactive GPS footprint maps, v2 dedupe/auto-cull and bidirectional plugin API.">
   <meta name="theme-color" content="#0c0f14">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Lumina EXIF — Local-first photo and video metadata workbench">
-  <meta property="og:description" content="Single ~20 MB Rust binary for photo & video metadata: multi-threaded batch EXIF, keyless map geotagging, v2 deduplication & 1600px HD compare. Zero telemetry.">
+  <meta property="og:description" content="Single ~22 MB Rust binary for photo & video metadata: batch EXIF, custom-logo EXIF frames, v2 crop-resilient watermarks, open-map GPS footprints, v2 dedupe & bidirectional plugin API. Zero telemetry.">
   <meta property="og:url" content="https://for404cat.github.io/lumina-exif/index.en.html">
   <meta property="og:image" content="https://for404cat.github.io/lumina-exif/assets/social-preview.png">
   <meta property="og:locale" content="en_US">
@@ -51,7 +51,7 @@
           <div>
             <p class="meta-line">RUST · EGUI · <strong>v0.3.0</strong> · WINDOWS / LINUX / MACOS</p>
             <h1>A folder-first photo &amp; video<br>metadata workbench in Rust.</h1>
-            <p class="lead">Lumina EXIF ships as a single ~20 MB native binary with no Electron, no catalog import, and zero telemetry. Point it at a local drive or SMB share to batch edit EXIF across CPU threads, pick GPS coordinates on keyless open maps, and cull burst shots in 1600 px HD.</p>
+            <p class="lead">Lumina EXIF ships as a single ~22 MB native binary with live bilingual UI and a 4-pane Settings Center—no Electron, no catalog import, and zero telemetry. Point it at a local drive or SMB share to batch edit EXIF across CPU threads, export custom-logo EXIF frames with crop-resilient watermarks, explore GPS footprints on open maps, cull bursts in 1600 px HD, and plug in local or cloud AI via <code>lumina-plugin/1</code>.</p>
             <div class="hero-actions">
               <a class="btn primary" href="https://github.com/for404cat/lumina-exif/releases" target="_blank" rel="noreferrer">Download Releases</a>
               <a class="btn" href="https://github.com/for404cat/lumina-exif" target="_blank" rel="noreferrer">Source on GitHub</a>
@@ -97,7 +97,7 @@
             <figure class="shot-panel" data-shot-panel="stats" data-shot-href="assets/en/stats.webp" hidden>
               <img src="assets/en/stats.webp" width="1800" height="1126" loading="lazy" alt="Lumina EXIF statistics dashboard">
               <figcaption class="shot-caption">
-                <div><strong>Statistics dashboard</strong>Live year, month, format, and camera distributions computed from the open folder, with one-click CSV / JSON manifest export.</div>
+                <div><strong>Statistics &amp; GPS footprint map</strong>Live year, month, gear, and exposure analytics paired with an interactive open-map footprint view (auto-fit bounds, click-to-locate clusters) and CSV / JSON export.</div>
                 <span class="dim">Windows · 1800×1126</span>
               </figcaption>
             </figure>
@@ -123,9 +123,9 @@
         </div>
         <div class="feature-list">
           <article class="feature-item">
-            <div class="feature-num">01 / BROWSE</div>
-            <h3>Tabbed browsing &amp; Lightbox</h3>
-            <p>Multiple folder tabs, virtualized grid, continuous zoom, timeline scrubber, and <code>Ctrl/Shift</code> multi-select. Press <code>Space</code> for full-screen Lightbox; exit via <code>Esc</code>, mouse Back button, or blank margins.</p>
+            <div class="feature-num">01 / BROWSE &amp; I18N</div>
+            <h3>Tabbed browsing, Lightbox &amp; bilingual UI</h3>
+            <p>Multiple folder tabs, virtualized grid, continuous zoom, timeline scrubber, and <code>Ctrl/Shift</code> multi-select. Live English / Simplified Chinese switching inside the 4-pane Settings Center, plus <code>Space</code> Lightbox.</p>
           </article>
           <article class="feature-item">
             <div class="feature-num">02 / BATCH EXIF</div>
@@ -133,24 +133,24 @@
             <p>Parallel EXIF writes via Rust <code>std::thread::scope</code> (4–8× faster), <code>±d/h/m/s</code> timestamp shifting, template extraction, one-click full privacy scrub, and <code>.bak</code> backups enabled by default.</p>
           </article>
           <article class="feature-item">
-            <div class="feature-num">03 / MAP GPS</div>
-            <h3>Keyless 5-style open map picker</h3>
-            <p>Interactive embedded map and full-screen picker with Nominatim place search and direct coordinate jump. Ships with Golden Dark, Dark Gray, Light Gray, OSM, and Satellite tiles cached locally.</p>
+            <div class="feature-num">03 / OPEN MAP &amp; FOOTPRINTS</div>
+            <h3>Keyless map picker &amp; GPS footprints</h3>
+            <p>Embedded and full-screen 5-style open map picker with Nominatim search; Statistics now renders an interactive GPS footprint map with auto-fit framing and bidirectional click-to-locate clusters.</p>
           </article>
           <article class="feature-item">
-            <div class="feature-num">04 / DEDUPE</div>
-            <h3>v2 vision dedupe &amp; 1600 px HD compare</h3>
-            <p>SHA-256 exact match + 32×32 DCT pHash + H+V dHash + 4×4 YCbCr color grid + 5-ROI sharpness scoring. Instant 4-level sensitivity re-clustering and synchronized 1600 px side-by-side zoom.</p>
+            <div class="feature-num">04 / DEDUPE &amp; AUTO-CULL</div>
+            <h3>v2 dedupe, auto-cull &amp; 1600 px HD compare</h3>
+            <p>SHA-256 + 32×32 DCT pHash + H+V dHash + 4×4 YCbCr color grid + 5-ROI sharpness. Zero-dependency basic auto-cull marks Pick/Maybe/Reject locally; double-click opens synchronized 1600 px side-by-side compare.</p>
           </article>
           <article class="feature-item">
-            <div class="feature-num">05 / VIDEO &amp; WATERMARK</div>
-            <h3>Read-only video &amp; LSB watermarking</h3>
-            <p>Pure-Rust MP4/MOV/3GP metadata parsing with confirmation before launching external players. Watermarking always outputs a new PNG copy and maintains a local visual index.</p>
+            <div class="feature-num">05 / EXIF FRAMES &amp; WATERMARK</div>
+            <h3>EXIF frames &amp; v2 crop-resilient watermarks</h3>
+            <p>4 frame presets + 9 original SDF brand emblems + one-click custom/private logo override, <code>Original/4K/2560px</code> sizing, and dual watermarks (Light JPEG fingerprint or 64×64 tiled LSB 3-channel PNG).</p>
           </article>
           <article class="feature-item">
-            <div class="feature-num">06 / SAFETY &amp; API</div>
-            <h3>Recycle Bin safety &amp; local read-only API</h3>
-            <p>Batch deletion defaults to the OS Recycle Bin or a quarantine folder. Optional read-only HTTP API bound strictly to <code>127.0.0.1</code> with Bearer token auth.</p>
+            <div class="feature-num">06 / PLUGIN API &amp; SAFETY</div>
+            <h3>Bidirectional plugin API &amp; Recycle Bin safety</h3>
+            <p>Batch deletion defaults to the OS Recycle Bin or a quarantine folder. Optional loopback <code>lumina-plugin/1</code> API lets external Ollama/ONNX or cloud AI models post non-destructive scores &amp; badges without touching originals.</p>
           </article>
         </div>
       </div>
@@ -221,10 +221,10 @@
 <span class="cmd">cd</span> lumina-exif
 <span class="cmd">cargo run</span> --release -- "D:\Photos"
 
-<span class="comment"># Open directly in stats, duplicates, or light theme</span>
+<span class="comment"># Open directly in stats, duplicates, light theme, or English UI (--vulkan on Windows)</span>
 <span class="cmd">cargo run</span> --release -- "D:\Photos" --stats
 <span class="cmd">cargo run</span> --release -- "D:\Photos" --duplicates
-<span class="cmd">cargo run</span> --release -- "D:\Photos" --light
+<span class="cmd">cargo run</span> --release -- "D:\Photos" --light --en
 
 <span class="comment"># Generate local test media (gitignored) and run checks</span>
 <span class="cmd">cargo run</span> --example make_samples
@@ -247,20 +247,25 @@
           <p>The repository includes notes on threading, state invariants, cache invalidation, the local HTTP API, and release checklists.</p>
         </div>
         <div class="doc-list">
+          <a class="doc-item" href="https://github.com/for404cat/lumina-exif/blob/main/docs/PLUGINS.en.md" target="_blank" rel="noreferrer">
+            <span>docs/PLUGINS.en.md</span>
+            <h3>Frames &amp; Plugin Guide</h3>
+            <p>Custom/private logos, dual-watermark modes, and local/cloud AI culling examples.</p>
+          </a>
+          <a class="doc-item" href="https://github.com/for404cat/lumina-exif/blob/main/docs/API.en.md" target="_blank" rel="noreferrer">
+            <span>docs/API.en.md</span>
+            <h3>Local Plugin API (lumina-plugin/1)</h3>
+            <p>Loopback 127.0.0.1 endpoints, active selection, annotation write-back, and threat model.</p>
+          </a>
           <a class="doc-item" href="https://github.com/for404cat/lumina-exif/blob/main/docs/ARCHITECTURE.en.md" target="_blank" rel="noreferrer">
             <span>docs/ARCHITECTURE.en.md</span>
             <h3>Architecture</h3>
-            <p>Scan pipeline, caches, dedupe algorithms, and performance bounds.</p>
+            <p>Scan pipeline, caches, dedupe/watermark algorithms, and performance bounds.</p>
           </a>
           <a class="doc-item" href="https://github.com/for404cat/lumina-exif/blob/main/docs/DEVELOPMENT.en.md" target="_blank" rel="noreferrer">
             <span>docs/DEVELOPMENT.en.md</span>
             <h3>Development</h3>
-            <p>Debugging, adding formats/fields/views, and release checks.</p>
-          </a>
-          <a class="doc-item" href="https://github.com/for404cat/lumina-exif/blob/main/docs/API.en.md" target="_blank" rel="noreferrer">
-            <span>docs/API.en.md</span>
-            <h3>Local API</h3>
-            <p>Read-only 127.0.0.1 endpoints, Bearer auth, and threat model.</p>
+            <p>Debugging, adding formats/fields/views, and tri-platform release checks.</p>
           </a>
         </div>
       </div>
