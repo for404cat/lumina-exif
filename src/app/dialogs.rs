@@ -759,6 +759,14 @@ impl ExifStudioApp {
         let target_count = dialog.targets.len();
         let busy = dialog.export_busy;
 
+        const WIN_W: f32 = 860.0;
+        const WIN_H: f32 = 548.0;
+        const CONTENT_W: f32 = 844.0;
+        const LEFT_W: f32 = 412.0;
+        const GAP_W: f32 = 14.0;
+        const RIGHT_W: f32 = CONTENT_W - LEFT_W - GAP_W; // 418.0
+        const RIGHT_INNER_W: f32 = RIGHT_W - 18.0; // 为滚动条留出恒定余量，彻底杜绝横向宽度震荡
+
         egui::Window::new(i18n::tr("EXIF 画框水印（自定义商标）", "EXIF Frame Watermark"))
             .id(Id::unique("frame-watermark-dialog"))
             .order(Order::Foreground)
@@ -766,345 +774,401 @@ impl ExifStudioApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .fixed_size(Vec2::new(860.0, 560.0))
+            .fixed_size(Vec2::new(WIN_W, WIN_H))
             .show(ctx, |ui| {
-                ui.columns(2, |cols| {
-                    // 左栏：实时预览
-                    cols[0].vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(i18n::tr("实时预览", "Live Preview"))
-                                    .size(13.0)
-                                    .strong()
-                                    .color(p.text),
-                            );
-                            if dialog.preview_busy {
-                                ui.spinner();
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let name = dialog
-                                    .primary_path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
-                                ui.add(
-                                    Label::new(RichText::new(name).size(10.5).color(p.coffee))
-                                        .truncate(),
-                                );
-                            });
-                        });
-                        ui.add_space(6.0);
-                        Frame::new()
-                            .fill(p.media_well)
-                            .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(10)
-                            .inner_margin(Margin::same(8))
-                            .show(ui, |ui| {
-                                let box_size = Vec2::new(ui.available_width(), 472.0);
-                                let (rect, _) = ui.allocate_exact_size(box_size, Sense::hover());
-                                if let Some(tex) = &dialog.preview_texture {
-                                    let ts = tex.size_vec2();
-                                    let scale = (rect.width() / ts.x.max(1.0))
-                                        .min(rect.height() / ts.y.max(1.0));
-                                    let fitted = Rect::from_center_size(rect.center(), ts * scale);
-                                    ui.painter().image(
-                                        tex.id(),
-                                        fitted,
-                                        Rect::from_min_max(
-                                            egui::Pos2::ZERO,
-                                            egui::Pos2::new(1.0, 1.0),
-                                        ),
-                                        Color32::WHITE,
-                                    );
-                                } else {
-                                    ui.painter().text(
-                                        rect.center(),
-                                        Align2::CENTER_CENTER,
-                                        i18n::tr("正在渲染画框预览…", "Rendering frame preview…"),
-                                        egui::FontId::proportional(12.5),
-                                        p.muted,
-                                    );
-                                }
-                            });
-                    });
+                ui.set_min_width(CONTENT_W);
+                ui.set_max_width(CONTENT_W);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
 
-                    // 右栏：画框风格、商标模式与明暗双水印选项
-                    cols[1].vertical(|ui| {
-                        ScrollArea::vertical()
-                            .id_salt("frame-dialog-controls")
-                            .max_height(460.0)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
+                    // 左栏：硬锁 412px 宽，实时预览
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(LEFT_W, 506.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_min_width(LEFT_W);
+                            ui.set_max_width(LEFT_W);
+                            ui.horizontal(|ui| {
+                                ui.set_width(LEFT_W);
                                 ui.label(
-                                    RichText::new(i18n::tr("画框风格预设", "Frame Style Preset"))
-                                        .size(12.0)
+                                    RichText::new(i18n::tr("实时预览", "Live Preview"))
+                                        .size(13.0)
                                         .strong()
                                         .color(p.text),
                                 );
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                    for style in FrameStyle::ALL {
-                                        if widgets::segment_chip(
-                                            ui,
-                                            style.label(),
-                                            dialog.style == style,
+                                if dialog.preview_busy {
+                                    ui.spinner();
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let name = dialog
+                                        .primary_path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default();
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(name).size(10.5).color(p.coffee),
                                         )
-                                        .clicked()
-                                        {
-                                            dialog.style = style;
-                                            dialog.preview_dirty = true;
-                                        }
+                                        .truncate(),
+                                    );
+                                });
+                            });
+                            ui.add_space(6.0);
+                            Frame::new()
+                                .fill(p.media_well)
+                                .stroke(Stroke::new(1.0, p.border))
+                                .corner_radius(10)
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    let box_size = Vec2::new(LEFT_W - 18.0, 464.0);
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(box_size, Sense::hover());
+                                    if let Some(tex) = &dialog.preview_texture {
+                                        let ts = tex.size_vec2();
+                                        let scale = (rect.width() / ts.x.max(1.0))
+                                            .min(rect.height() / ts.y.max(1.0));
+                                        let fitted =
+                                            Rect::from_center_size(rect.center(), ts * scale);
+                                        ui.painter().image(
+                                            tex.id(),
+                                            fitted,
+                                            Rect::from_min_max(
+                                                egui::Pos2::ZERO,
+                                                egui::Pos2::new(1.0, 1.0),
+                                            ),
+                                            Color32::WHITE,
+                                        );
+                                    } else {
+                                        ui.painter().text(
+                                            rect.center(),
+                                            Align2::CENTER_CENTER,
+                                            i18n::tr(
+                                                "正在渲染画框预览…",
+                                                "Rendering frame preview…",
+                                            ),
+                                            egui::FontId::proportional(12.5),
+                                            p.muted,
+                                        );
                                     }
                                 });
+                        },
+                    );
 
-                                ui.add_space(10.0);
-                                ui.label(
-                                    RichText::new(i18n::tr("商标与徽标", "Logo & Emblem"))
+                    ui.add_space(GAP_W);
+
+                    // 右栏：硬锁 418px 宽，画框风格、商标模式与明暗双水印选项
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(RIGHT_W, 506.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_min_width(RIGHT_W);
+                            ui.set_max_width(RIGHT_W);
+                            ScrollArea::vertical()
+                                .id_salt("frame-dialog-controls")
+                                .max_width(RIGHT_W)
+                                .max_height(462.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_min_width(RIGHT_INNER_W);
+                                    ui.set_max_width(RIGHT_INNER_W);
+
+                                    ui.label(
+                                        RichText::new(i18n::tr(
+                                            "画框风格预设",
+                                            "Frame Style Preset",
+                                        ))
                                         .size(12.0)
                                         .strong()
                                         .color(p.text),
-                                );
-                                ui.add_space(4.0);
-                                let priv_color = if dialog.only_private_logo {
-                                    p.amber
-                                } else {
-                                    p.text
-                                };
-                                if ui
-                                    .checkbox(
-                                        &mut dialog.only_private_logo,
-                                        RichText::new(i18n::tr(
-                                            "仅使用私有 Logo（无视相机型号统一覆盖）",
-                                            "Private Logo Only (override all camera brands)",
-                                        ))
-                                        .size(11.5)
-                                        .color(priv_color),
-                                    )
-                                    .changed()
-                                {
-                                    dialog.preview_dirty = true;
-                                }
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(if dialog.only_private_logo {
-                                            if has_private_logo {
-                                                i18n::tr(
-                                                    "当前：已绑定私有 Logo",
-                                                    "Active: custom private logo",
-                                                )
-                                                .to_string()
-                                            } else {
-                                                i18n::tr(
-                                                    "尚未上传私有 Logo，请前往设置上传",
-                                                    "No private logo uploaded yet — open Settings",
-                                                )
-                                                .to_string()
-                                            }
-                                        } else if i18n::is_en() {
-                                            format!(
-                                                "Brand mappings: {brand_rule_count} · fallback: built-in emblem"
-                                            )
-                                        } else {
-                                            format!(
-                                                "已配品牌映射 {brand_rule_count} 条 · 未命中时使用内置徽章"
-                                            )
-                                        })
-                                        .size(10.5)
-                                        .color(p.coffee),
                                     );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if widgets::btn_ghost(
-                                            ui,
-                                            i18n::tr("管理商标…", "Manage Logos…"),
-                                        )
-                                        .clicked()
-                                        {
-                                            open_logo_settings = true;
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                        for style in FrameStyle::ALL {
+                                            if widgets::segment_chip(
+                                                ui,
+                                                style.label(),
+                                                dialog.style == style,
+                                            )
+                                            .clicked()
+                                            {
+                                                dialog.style = style;
+                                                dialog.preview_dirty = true;
+                                            }
                                         }
                                     });
-                                });
 
-                                ui.add_space(10.0);
-                                ui.label(
-                                    RichText::new(i18n::tr("参数与文案", "Metadata & Tagline"))
-                                        .size(12.0)
-                                        .strong()
-                                        .color(p.text),
-                                );
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .checkbox(
-                                            &mut dialog.show_lens,
-                                            RichText::new(i18n::tr("显示镜头信息", "Show Lens"))
-                                                .size(11.5),
-                                        )
-                                        .changed()
-                                    {
-                                        dialog.preview_dirty = true;
-                                    }
                                     ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new(i18n::tr("商标与徽标", "Logo & Emblem"))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(p.text),
+                                    );
+                                    ui.add_space(4.0);
+                                    let priv_color = if dialog.only_private_logo {
+                                        p.amber
+                                    } else {
+                                        p.text
+                                    };
                                     if ui
                                         .checkbox(
-                                            &mut dialog.show_date,
-                                            RichText::new(i18n::tr("显示拍摄时间", "Show Date"))
-                                                .size(11.5),
+                                            &mut dialog.only_private_logo,
+                                            RichText::new(i18n::tr(
+                                                "仅使用私有 Logo（无视相机型号统一覆盖）",
+                                                "Private Logo Only (override all camera brands)",
+                                            ))
+                                            .size(11.5)
+                                            .color(priv_color),
                                         )
                                         .changed()
                                     {
                                         dialog.preview_dirty = true;
                                     }
-                                });
-                                ui.add_space(5.0);
-                                if ui
-                                    .add(
-                                        TextEdit::singleline(&mut dialog.custom_tagline)
-                                            .hint_text(i18n::tr(
-                                                "自定义副标题/签名（留空则自动读取 EXIF 镜头）",
-                                                "Custom tagline / credit (blank uses EXIF lens)",
-                                            ))
-                                            .desired_width(f32::INFINITY),
-                                    )
-                                    .changed()
-                                {
-                                    dialog.preview_dirty = true;
-                                }
+                                    ui.horizontal(|ui| {
+                                        ui.set_width(RIGHT_INNER_W);
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(if dialog.only_private_logo {
+                                                    if has_private_logo {
+                                                        i18n::tr(
+                                                            "当前：已绑定私有 Logo",
+                                                            "Active: custom private logo",
+                                                        )
+                                                        .to_string()
+                                                    } else {
+                                                        i18n::tr(
+                                                            "尚未上传私有 Logo，请前往设置上传",
+                                                            "No private logo uploaded yet — open Settings",
+                                                        )
+                                                        .to_string()
+                                                    }
+                                                } else if i18n::is_en() {
+                                                    format!(
+                                                        "Brand mappings: {brand_rule_count} · fallback: built-in emblem"
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "已配品牌映射 {brand_rule_count} 条 · 未命中时使用内置徽章"
+                                                    )
+                                                })
+                                                .size(10.5)
+                                                .color(p.coffee),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if widgets::btn_ghost(
+                                                    ui,
+                                                    i18n::tr("管理商标…", "Manage Logos…"),
+                                                )
+                                                .clicked()
+                                                {
+                                                    open_logo_settings = true;
+                                                }
+                                            },
+                                        );
+                                    });
 
-                                ui.add_space(10.0);
-                                ui.horizontal(|ui| {
+                                    ui.add_space(10.0);
                                     ui.label(
-                                        RichText::new(i18n::tr("输出子文件夹", "Output Folder"))
+                                        RichText::new(i18n::tr("参数与文案", "Metadata & Tagline"))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(p.text),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .checkbox(
+                                                &mut dialog.show_lens,
+                                                RichText::new(i18n::tr(
+                                                    "显示镜头信息",
+                                                    "Show Lens",
+                                                ))
+                                                .size(11.5),
+                                            )
+                                            .changed()
+                                        {
+                                            dialog.preview_dirty = true;
+                                        }
+                                        ui.add_space(10.0);
+                                        if ui
+                                            .checkbox(
+                                                &mut dialog.show_date,
+                                                RichText::new(i18n::tr(
+                                                    "显示拍摄时间",
+                                                    "Show Date",
+                                                ))
+                                                .size(11.5),
+                                            )
+                                            .changed()
+                                        {
+                                            dialog.preview_dirty = true;
+                                        }
+                                    });
+                                    ui.add_space(5.0);
+                                    if ui
+                                        .add(
+                                            TextEdit::singleline(&mut dialog.custom_tagline)
+                                                .hint_text(i18n::tr(
+                                                    "自定义副标题/签名（留空则自动读取 EXIF 镜头）",
+                                                    "Custom tagline / credit (blank uses EXIF lens)",
+                                                ))
+                                                .desired_width(RIGHT_INNER_W - 10.0),
+                                        )
+                                        .changed()
+                                    {
+                                        dialog.preview_dirty = true;
+                                    }
+
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(i18n::tr(
+                                                "输出子文件夹",
+                                                "Output Folder",
+                                            ))
                                             .size(11.5)
                                             .color(p.muted),
-                                    );
-                                    ui.add(
-                                        TextEdit::singleline(&mut dialog.folder)
-                                            .hint_text("framed")
-                                            .desired_width(170.0),
-                                    );
-                                });
-
-                                ui.add_space(10.0);
-                                Frame::new()
-                                    .fill(p.surface_soft)
-                                    .stroke(Stroke::new(1.0, p.border))
-                                    .corner_radius(8)
-                                    .inner_margin(Margin::same(8))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.checkbox(
-                                            &mut dialog.embed_invisible,
-                                            RichText::new(i18n::tr(
-                                                "明暗双水印：同步嵌入 v2 抗裁剪隐写暗水印（输出无损 PNG）",
-                                                "Dual Watermark: also embed v2 crop-resilient LSB (PNG)",
-                                            ))
-                                            .size(11.0)
-                                            .color(p.text),
                                         );
-                                        if dialog.embed_invisible {
-                                            ui.add_space(5.0);
-                                            ui.add(
-                                                TextEdit::singleline(&mut dialog.invisible_text)
+                                        ui.add(
+                                            TextEdit::singleline(&mut dialog.folder)
+                                                .hint_text("framed")
+                                                .desired_width(170.0),
+                                        );
+                                    });
+
+                                    ui.add_space(10.0);
+                                    Frame::new()
+                                        .fill(p.surface_soft)
+                                        .stroke(Stroke::new(1.0, p.border))
+                                        .corner_radius(8)
+                                        .inner_margin(Margin::same(8))
+                                        .show(ui, |ui| {
+                                            let box_w = RIGHT_INNER_W - 18.0;
+                                            ui.set_min_width(box_w);
+                                            ui.set_max_width(box_w);
+                                            ui.checkbox(
+                                                &mut dialog.embed_invisible,
+                                                RichText::new(i18n::tr(
+                                                    "明暗双水印：同步嵌入 v2 抗裁剪隐写暗水印（无损 PNG）",
+                                                    "Dual Watermark: also embed v2 crop-resilient LSB (PNG)",
+                                                ))
+                                                .size(11.0)
+                                                .color(p.text),
+                                            );
+                                            if dialog.embed_invisible {
+                                                ui.add_space(5.0);
+                                                ui.add(
+                                                    TextEdit::singleline(
+                                                        &mut dialog.invisible_text,
+                                                    )
                                                     .hint_text(i18n::tr(
                                                         "暗水印版权文本（如 © 2026 作者）",
                                                         "Invisible copyright text",
                                                     ))
-                                                    .desired_width(f32::INFINITY),
-                                            );
-                                            ui.add_space(4.0);
-                                            ui.add(
-                                                TextEdit::singleline(
-                                                    &mut dialog.invisible_passphrase,
-                                                )
-                                                .password(true)
-                                                .hint_text(i18n::tr(
-                                                    "暗水印口令（可选）",
-                                                    "Passphrase (optional)",
-                                                ))
-                                                .desired_width(f32::INFINITY),
-                                            );
-                                        }
-                                    });
+                                                    .desired_width(box_w - 8.0),
+                                                );
+                                                ui.add_space(4.0);
+                                                ui.add(
+                                                    TextEdit::singleline(
+                                                        &mut dialog.invisible_passphrase,
+                                                    )
+                                                    .password(true)
+                                                    .hint_text(i18n::tr(
+                                                        "暗水印口令（可选）",
+                                                        "Passphrase (optional)",
+                                                    ))
+                                                    .desired_width(box_w - 8.0),
+                                                );
+                                            }
+                                        });
 
-                                if let Some((ok, msg)) = &dialog.message {
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new(msg)
-                                            .size(11.0)
-                                            .color(if *ok { p.green } else { p.red }),
-                                    );
-                                }
-                                if let Some(out) = &dialog.last_output {
-                                    ui.add_space(3.0);
-                                    let resp = ui
-                                        .add(
-                                            Label::new(
-                                                RichText::new(out.display().to_string())
-                                                    .size(10.5)
-                                                    .color(p.ice)
-                                                    .underline(),
-                                            )
-                                            .sense(Sense::click())
-                                            .wrap(),
-                                        )
-                                        .on_hover_text(i18n::tr(
-                                            "点击打开输出文件夹",
-                                            "Click to open output folder",
-                                        ));
-                                    if resp.clicked()
-                                        && let Some(parent) = out.parent()
-                                    {
-                                        platform::open_directory(parent);
+                                    if let Some((ok, msg)) = &dialog.message {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(msg)
+                                                .size(11.0)
+                                                .color(if *ok { p.green } else { p.red }),
+                                        );
                                     }
-                                }
-                            });
+                                    if let Some(out) = &dialog.last_output {
+                                        ui.add_space(3.0);
+                                        let resp = ui
+                                            .add(
+                                                Label::new(
+                                                    RichText::new(out.display().to_string())
+                                                        .size(10.5)
+                                                        .color(p.ice)
+                                                        .underline(),
+                                                )
+                                                .sense(Sense::click())
+                                                .wrap(),
+                                            )
+                                            .on_hover_text(i18n::tr(
+                                                "点击打开输出文件夹",
+                                                "Click to open output folder",
+                                            ));
+                                        if resp.clicked()
+                                            && let Some(parent) = out.parent()
+                                        {
+                                            platform::open_directory(parent);
+                                        }
+                                    }
+                                });
 
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let can_embed = !dialog.embed_invisible
-                                || !dialog.invisible_text.trim().is_empty();
-                            if ui
-                                .add_enabled(
-                                    !busy && can_embed,
-                                    Button::new(
-                                        RichText::new(i18n::tr("导出当前画框", "Export Current"))
-                                            .size(12.5)
-                                            .color(p.on_accent),
-                                    )
-                                    .fill(p.ice)
-                                    .stroke(Stroke::NONE),
-                                )
-                                .clicked()
-                            {
-                                export_single = true;
-                            }
-                            if target_count > 1
-                                && ui
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let can_embed = !dialog.embed_invisible
+                                    || !dialog.invisible_text.trim().is_empty();
+                                if ui
                                     .add_enabled(
                                         !busy && can_embed,
                                         Button::new(
-                                            RichText::new(if i18n::is_en() {
-                                                format!("Batch Export ({target_count})")
-                                            } else {
-                                                format!("批量生成所选 ({target_count} 张)")
-                                            })
+                                            RichText::new(i18n::tr(
+                                                "导出当前画框",
+                                                "Export Current",
+                                            ))
                                             .size(12.5)
                                             .color(p.on_accent),
                                         )
-                                        .fill(p.amber)
+                                        .fill(p.ice)
                                         .stroke(Stroke::NONE),
                                     )
                                     .clicked()
-                            {
-                                export_batch = true;
-                            }
-                            if busy {
-                                ui.spinner();
-                            }
-                        });
-                    });
+                                {
+                                    export_single = true;
+                                }
+                                if target_count > 1
+                                    && ui
+                                        .add_enabled(
+                                            !busy && can_embed,
+                                            Button::new(
+                                                RichText::new(if i18n::is_en() {
+                                                    format!("Batch Export ({target_count})")
+                                                } else {
+                                                    format!("批量生成所选 ({target_count} 张)")
+                                                })
+                                                .size(12.5)
+                                                .color(p.on_accent),
+                                            )
+                                            .fill(p.amber)
+                                            .stroke(Stroke::NONE),
+                                        )
+                                        .clicked()
+                                {
+                                    export_batch = true;
+                                }
+                                if busy {
+                                    ui.spinner();
+                                }
+                            });
+                        },
+                    );
                 });
             });
 
@@ -1122,6 +1186,92 @@ impl ExifStudioApp {
             self.start_frame_export(false);
         } else if export_batch {
             self.start_frame_export(true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchored_two_pane_modal_does_not_oscillate_horizontally() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut rects = Vec::new();
+        let mut tagline = String::new();
+        for frame in 0..10 {
+            raw.time = Some(frame as f64 * 0.016);
+            raw.events = vec![egui::Event::PointerMoved(egui::pos2(
+                520.0 + frame as f32 * 17.0,
+                380.0 + frame as f32 * 9.0,
+            ))];
+            let mut win_rect = Rect::NOTHING;
+            let mut out = ctx.run_ui(raw.clone(), |root| {
+                let resp = egui::Window::new("EXIF Frame Watermark")
+                    .id(Id::unique("test-frame-dialog-stable"))
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .collapsible(false)
+                    .resizable(false)
+                    .fixed_size(Vec2::new(860.0, 548.0))
+                    .show(root.ctx(), |ui| {
+                        ui.set_min_width(844.0);
+                        ui.set_max_width(844.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(412.0, 506.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_min_width(412.0);
+                                    ui.set_max_width(412.0);
+                                    ui.allocate_exact_size(Vec2::new(394.0, 464.0), Sense::hover());
+                                },
+                            );
+                            ui.add_space(14.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(418.0, 506.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_min_width(418.0);
+                                    ui.set_max_width(418.0);
+                                    ScrollArea::vertical()
+                                        .id_salt("test-right-scroll")
+                                        .max_width(418.0)
+                                        .max_height(462.0)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(400.0);
+                                            ui.set_max_width(400.0);
+                                            ui.add(
+                                                TextEdit::singleline(&mut tagline)
+                                                    .desired_width(390.0),
+                                            );
+                                        });
+                                },
+                            );
+                        });
+                    });
+                if let Some(inner) = resp {
+                    win_rect = inner.response.rect;
+                }
+            });
+            out.textures_delta.clear();
+            rects.push(win_rect);
+        }
+        let baseline = rects[2];
+        for (i, r) in rects.iter().enumerate().skip(3) {
+            assert!(
+                (r.left() - baseline.left()).abs() < 0.01
+                    && (r.width() - baseline.width()).abs() < 0.01,
+                "frame {i} oscillated: baseline={baseline:?}, current={r:?}"
+            );
         }
     }
 }

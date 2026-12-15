@@ -108,11 +108,14 @@ impl ExifStudioApp {
             .resizable(false)
             .fixed_size(Vec2::new(710.0, settings_height))
             .show(ctx, |ui| {
+                const CONTENT_W: f32 = 694.0;
+                ui.set_min_width(CONTENT_W);
+                ui.set_max_width(CONTENT_W);
                 let footer_height = 44.0;
-                let body_height = (ui.available_height() - footer_height).max(260.0);
+                let body_height = (settings_height - 52.0 - footer_height).max(260.0);
 
                 ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), body_height),
+                    Vec2::new(CONTENT_W, body_height),
                     Layout::left_to_right(Align::Min),
                     |ui| {
                         // 左侧分类导航栏
