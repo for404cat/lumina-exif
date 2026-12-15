@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat, ImageReader, Limits, Rgba, RgbaImage};
+use image::{DynamicImage, ExtendedColorType, ImageFormat, ImageReader, Limits, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n;
@@ -569,10 +569,16 @@ pub fn export_framed(
         let tmp = output.with_extension(format!("tmp-{}", std::process::id()));
         let res = (|| -> Result<(), String> {
             let mut file = File::create(&tmp).map_err(|e| format!("无法创建输出文件：{e}"))?;
-            let rgb = DynamicImage::ImageRgba8(framed.clone()).to_rgb8();
+            let (fw, fh) = framed.dimensions();
+            let mut rgb = Vec::with_capacity((fw as usize) * (fh as usize) * 3);
+            for px in framed.pixels() {
+                rgb.push(px[0]);
+                rgb.push(px[1]);
+                rgb.push(px[2]);
+            }
             let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 92);
             encoder
-                .encode_image(&rgb)
+                .encode(&rgb, fw, fh, ExtendedColorType::Rgb8)
                 .map_err(|e| format!("写入 JPEG 失败：{e}"))?;
             file.sync_all().map_err(|e| format!("同步文件失败：{e}"))?;
             fs::rename(&tmp, &output).map_err(|e| format!("保存文件失败：{e}"))

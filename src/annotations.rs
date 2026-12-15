@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -73,7 +74,10 @@ impl PhotoAnnotation {
         } else {
             truncate_chars(&source, 64)
         };
-        self.score = self.score.map(|s| s.clamp(0.0, 10.0));
+        self.score = self
+            .score
+            .filter(|s| s.is_finite())
+            .map(|s| s.clamp(0.0, 10.0));
         self.badges = self
             .badges
             .into_iter()
@@ -111,10 +115,13 @@ struct StoreInner {
     revision: u64,
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// 线程安全、可持久化且被 UI 与本地插件 API 共享的媒体注解库。
 pub struct AnnotationStore {
     path: PathBuf,
     inner: RwLock<StoreInner>,
+    save_lock: Mutex<()>,
 }
 
 impl AnnotationStore {
@@ -136,6 +143,7 @@ impl AnnotationStore {
                 dirty: false,
                 revision: 1,
             }),
+            save_lock: Mutex::new(()),
         })
     }
 
@@ -242,12 +250,16 @@ impl AnnotationStore {
     }
 
     pub fn save(&self) {
-        let snapshot = {
+        let _save_guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (snap_rev, snapshot) = {
             let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
             if !guard.dirty {
                 return;
             }
-            guard.by_key.values().cloned().collect::<Vec<_>>()
+            (
+                guard.revision,
+                guard.by_key.values().cloned().collect::<Vec<_>>(),
+            )
         };
         let payload = StoreFile {
             version: STORE_VERSION,
@@ -262,9 +274,10 @@ impl AnnotationStore {
         if fs::create_dir_all(parent).is_err() {
             return;
         }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let temporary = self
             .path
-            .with_extension(format!("tmp-{}", std::process::id()));
+            .with_extension(format!("tmp-{}-{seq}", std::process::id()));
         if fs::write(&temporary, bytes).is_err() {
             return;
         }
@@ -275,7 +288,9 @@ impl AnnotationStore {
         }
         if fs::rename(&temporary, &self.path).is_ok() {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            guard.dirty = false;
+            if guard.revision == snap_rev {
+                guard.dirty = false;
+            }
         } else {
             let _ = fs::remove_file(&temporary);
         }
@@ -358,5 +373,20 @@ mod tests {
         );
         assert_eq!(reloaded.clear_source("ai-blink-plugin"), 1);
         assert_eq!(reloaded.len(), 1);
+
+        // NaN / 非有限评分必须被清理为 None，避免污染 JSON 序列化
+        let nan_item = PhotoAnnotation {
+            path: "D:/photos/c.jpg".to_string(),
+            source: "test".to_string(),
+            status: None,
+            score: Some(f32::NAN),
+            badges: vec![],
+            tags: vec![],
+            note: None,
+            updated_at: 0,
+        }
+        .sanitized()
+        .unwrap();
+        assert_eq!(nan_item.score, None);
     }
 }
