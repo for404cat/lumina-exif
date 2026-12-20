@@ -341,11 +341,10 @@ impl ExifStudioApp {
             if tab.scanning {
                 widgets::card_compact(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spinner();
                         ui.label(
                             RichText::new(i18n::tr(
-                                "文件夹仍在扫描，完成后自动开始多维感知分析",
-                                "Folder scan in progress — visual analysis will start automatically once done",
+                                "● 文件夹仍在扫描，完成后自动开始多维感知分析",
+                                "● Folder scan in progress — visual analysis will start automatically once done",
                             ))
                             .size(12.0)
                             .color(p.muted),
@@ -354,22 +353,20 @@ impl ExifStudioApp {
                 });
             } else if let Some((done, total)) = tab.vision_progress {
                 widgets::card_compact(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new(if i18n::is_en() {
-                                format!(
-                                    "Computing full-res sharpness, DCT pHash & color grid: {done} / {total}"
-                                )
-                            } else {
-                                format!(
-                                    "正在计算全分辨率锐度、DCT pHash 与色彩指纹：{done} / {total}"
-                                )
-                            })
-                            .size(12.0)
-                            .color(p.text),
-                        );
-                    });
+                    let pct = (done as f64 * 100.0 / total.max(1) as f64).clamp(0.0, 100.0);
+                    ui.label(
+                        RichText::new(if i18n::is_en() {
+                            format!(
+                                "Computing full-res sharpness, DCT pHash & color grid: {done} / {total} ({pct:.1}%)"
+                            )
+                        } else {
+                            format!(
+                                "正在计算全分辨率锐度、DCT pHash 与色彩指纹：{done} / {total}（{pct:.1}%）"
+                            )
+                        })
+                        .size(12.0)
+                        .color(p.text),
+                    );
                     ui.add_space(6.0);
                     ui.add(
                         ProgressBar::new(done as f32 / total.max(1) as f32)
@@ -478,14 +475,11 @@ impl ExifStudioApp {
                 });
             } else {
                 widgets::card_compact(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new(i18n::tr("正在准备视觉分析…", "Preparing visual analysis…"))
-                                .size(12.0)
-                                .color(p.muted),
-                        );
-                    });
+                    ui.label(
+                        RichText::new(i18n::tr("● 正在准备视觉分析…", "● Preparing visual analysis…"))
+                            .size(12.0)
+                            .color(p.muted),
+                    );
                 });
             }
 

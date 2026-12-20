@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use image::{DynamicImage, GenericImageView, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,15 @@ const MAX_RECORDS: usize = 100_000;
 const MIN_WORKERS: usize = 4;
 const MAX_WORKERS: usize = 16;
 const EXACT_PAIRWISE_LIMIT: usize = 2_400;
+/// 预读流水线总在途字节预算（192 MB），避免 SMB 吞吐高于解码时撑爆内存。
+const PIPELINE_BYTE_BUDGET: usize = 192 * 1024 * 1024;
+/// 单文件走内存单次读取（复用同一份字节计算 SHA-256 + 解码）的上限（128 MB）。
+const SINGLE_READ_MAX_BYTES: u64 = 128 * 1024 * 1024;
+/// 大图（编码体积 > 16 MB）并发解码配额上限，压平 2.27 GB 内存尖峰。
+const LARGE_FILE_THRESHOLD: u64 = 16 * 1024 * 1024;
+const MAX_CONCURRENT_LARGE_DECODES: usize = 4;
+const CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(60);
+const CACHE_SAVE_MIN_NEW: usize = 200;
 
 /// User-selectable duplicate matching strictness.
 /// Changing this re-clusters cached fingerprints instantaneously without re-decoding images.
@@ -488,6 +498,126 @@ pub fn cached_report(
     Some(build_report(items, 0, total, sensitivity))
 }
 
+/// 在途内存字节预算锁：预读线程按需申请，解码完成后 RAII 归还，取消时通过超时唤醒立即退出。
+struct ByteBudget {
+    max_bytes: usize,
+    state: Mutex<usize>,
+    cv: Condvar,
+}
+
+impl ByteBudget {
+    fn new(max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_bytes,
+            state: Mutex::new(0),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>, bytes: usize, cancel: &AtomicBool) -> Option<BudgetGuard> {
+        let need = bytes.min(self.max_bytes).max(1);
+        let mut used = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while *used > 0 && *used + need > self.max_bytes {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(used, Duration::from_millis(60))
+                .unwrap_or_else(|e| e.into_inner());
+            used = next;
+        }
+        *used += need;
+        Some(BudgetGuard {
+            budget: self.clone(),
+            amount: need,
+        })
+    }
+
+    fn release(&self, amount: usize) {
+        let mut used = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(amount);
+        self.cv.notify_all();
+    }
+}
+
+struct BudgetGuard {
+    budget: Arc<ByteBudget>,
+    amount: usize,
+}
+
+impl Drop for BudgetGuard {
+    fn drop(&mut self) {
+        self.budget.release(self.amount);
+    }
+}
+
+/// 大图解码并发配额，防止 16 个工作线程同时解码 40MP–60MP 大图导致内存飙升至 2GB+。
+struct LargeDecodeGate {
+    limit: usize,
+    active: Mutex<usize>,
+    cv: Condvar,
+}
+
+impl LargeDecodeGate {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit: limit.max(1),
+            active: Mutex::new(0),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>, cancel: &AtomicBool) -> Option<DecodePermit> {
+        let mut count = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *count >= self.limit {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(count, Duration::from_millis(60))
+                .unwrap_or_else(|e| e.into_inner());
+            count = next;
+        }
+        *count += 1;
+        Some(DecodePermit { gate: self.clone() })
+    }
+
+    fn release(&self) {
+        let mut count = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        self.cv.notify_all();
+    }
+}
+
+struct DecodePermit {
+    gate: Arc<LargeDecodeGate>,
+}
+
+impl Drop for DecodePermit {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
+}
+
+enum PrefetchedItem {
+    Bytes {
+        entry: VisionEntry,
+        needs_content_hash: bool,
+        bytes: Vec<u8>,
+        _budget: BudgetGuard,
+    },
+    StreamPath {
+        entry: VisionEntry,
+        needs_content_hash: bool,
+    },
+    ReadError {
+        path: PathBuf,
+        error: String,
+    },
+}
+
 fn run_analysis(
     entries: Vec<VisionEntry>,
     cache: Arc<VisionCache>,
@@ -530,37 +660,180 @@ fn run_analysis(
         return;
     }
 
-    let missing = Arc::new(missing);
-    let next = Arc::new(AtomicUsize::new(0));
+    // 按路径排序，提高 SMB 机械盘顺序读取命中率，减少多路随机寻道
+    missing.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+
+    let missing_count = missing.len();
+    let large_gate = LargeDecodeGate::new(MAX_CONCURRENT_LARGE_DECODES);
     let (result_tx, result_rx) = mpsc::channel::<(PathBuf, Result<Fingerprint, String>)>();
-    let workers = worker_count().min(missing.len());
     let mut spawned = 0usize;
-    for index in 0..workers {
-        let missing = missing.clone();
-        let next = next.clone();
-        let cancel = cancel.clone();
-        let result_tx = result_tx.clone();
-        let spawn = std::thread::Builder::new()
-            .name(format!("exif-vision-{index}"))
-            .spawn(move || {
-                loop {
-                    if cancel.load(Ordering::Relaxed) {
-                        return;
+
+    if missing_count >= 16 {
+        // 流水线模式：3 个顺序预读线程 + CPU 并行解码池（单次读盘复用字节算 SHA-256 + 解码）
+        let missing = Arc::new(missing);
+        let next_io = Arc::new(AtomicUsize::new(0));
+        let budget = ByteBudget::new(PIPELINE_BYTE_BUDGET);
+        let (io_tx, io_rx) = mpsc::sync_channel::<PrefetchedItem>(16);
+        let io_rx = Arc::new(Mutex::new(io_rx));
+
+        let io_workers = 3usize.min(missing_count);
+        for i in 0..io_workers {
+            let missing = missing.clone();
+            let next_io = next_io.clone();
+            let cancel = cancel.clone();
+            let budget = budget.clone();
+            let io_tx = io_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("exif-vision-io-{i}"))
+                .spawn(move || {
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let pos = next_io.fetch_add(1, Ordering::Relaxed);
+                        let Some((entry, needs_hash)) = missing.get(pos) else {
+                            return;
+                        };
+                        let item = if entry.size > SINGLE_READ_MAX_BYTES {
+                            PrefetchedItem::StreamPath {
+                                entry: entry.clone(),
+                                needs_content_hash: *needs_hash,
+                            }
+                        } else {
+                            let est = (entry.size as usize).max(64 * 1024);
+                            let Some(guard) = budget.acquire(est, &cancel) else {
+                                return;
+                            };
+                            match fs::read(&entry.path) {
+                                Ok(bytes) => PrefetchedItem::Bytes {
+                                    entry: entry.clone(),
+                                    needs_content_hash: *needs_hash,
+                                    bytes,
+                                    _budget: guard,
+                                },
+                                Err(err) => PrefetchedItem::ReadError {
+                                    path: entry.path.clone(),
+                                    error: format!("无法读取图片：{err}"),
+                                },
+                            }
+                        };
+                        if io_tx.send(item).is_err() {
+                            return;
+                        }
                     }
-                    let position = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((entry, needs_content_hash)) = missing.get(position) else {
-                        return;
-                    };
-                    let result = fingerprint_entry(entry, *needs_content_hash);
-                    if result_tx.send((entry.path.clone(), result)).is_err() {
-                        return;
-                    }
-                }
-            });
-        if spawn.is_err() {
-            break;
+                });
         }
-        spawned += 1;
+        drop(io_tx);
+
+        let workers = worker_count().min(missing_count);
+        for index in 0..workers {
+            let io_rx = io_rx.clone();
+            let cancel = cancel.clone();
+            let large_gate = large_gate.clone();
+            let result_tx = result_tx.clone();
+            let spawn = std::thread::Builder::new()
+                .name(format!("exif-vision-{index}"))
+                .spawn(move || {
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let item = {
+                            let rx = io_rx.lock().unwrap_or_else(|e| e.into_inner());
+                            rx.recv_timeout(Duration::from_millis(80))
+                        };
+                        let item = match item {
+                            Ok(it) => it,
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        };
+                        let (path, result) = match item {
+                            PrefetchedItem::Bytes {
+                                entry,
+                                needs_content_hash,
+                                bytes,
+                                _budget,
+                            } => {
+                                let _permit = if entry.size > LARGE_FILE_THRESHOLD {
+                                    let Some(p) = large_gate.acquire(&cancel) else {
+                                        return;
+                                    };
+                                    Some(p)
+                                } else {
+                                    None
+                                };
+                                let res = fingerprint_entry_from_bytes(
+                                    &entry,
+                                    &bytes,
+                                    needs_content_hash,
+                                );
+                                drop(bytes);
+                                drop(_budget);
+                                (entry.path, res)
+                            }
+                            PrefetchedItem::StreamPath {
+                                entry,
+                                needs_content_hash,
+                            } => {
+                                let _permit = large_gate.acquire(&cancel);
+                                if _permit.is_none() {
+                                    return;
+                                }
+                                let res = fingerprint_entry(&entry, needs_content_hash);
+                                (entry.path, res)
+                            }
+                            PrefetchedItem::ReadError { path, error } => (path, Err(error)),
+                        };
+                        if result_tx.send((path, result)).is_err() {
+                            return;
+                        }
+                    }
+                });
+            if spawn.is_err() {
+                break;
+            }
+            spawned += 1;
+        }
+    } else {
+        let missing = Arc::new(missing);
+        let next = Arc::new(AtomicUsize::new(0));
+        let workers = worker_count().min(missing_count);
+        for index in 0..workers {
+            let missing = missing.clone();
+            let next = next.clone();
+            let cancel = cancel.clone();
+            let large_gate = large_gate.clone();
+            let result_tx = result_tx.clone();
+            let spawn = std::thread::Builder::new()
+                .name(format!("exif-vision-{index}"))
+                .spawn(move || {
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let position = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((entry, needs_content_hash)) = missing.get(position) else {
+                            return;
+                        };
+                        let _permit = if entry.size > LARGE_FILE_THRESHOLD {
+                            let Some(p) = large_gate.acquire(&cancel) else {
+                                return;
+                            };
+                            Some(p)
+                        } else {
+                            None
+                        };
+                        let result = fingerprint_entry(entry, *needs_content_hash);
+                        if result_tx.send((entry.path.clone(), result)).is_err() {
+                            return;
+                        }
+                    }
+                });
+            if spawn.is_err() {
+                break;
+            }
+            spawned += 1;
+        }
     }
     drop(result_tx);
 
@@ -570,29 +843,32 @@ fn run_analysis(
     }
 
     let mut failed = 0usize;
+    let mut unsaved = 0usize;
     let mut last_save = std::time::Instant::now();
     while done < total {
         if cancel.load(Ordering::Relaxed) {
             cache.save();
             return;
         }
-        match result_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+        match result_rx.recv_timeout(Duration::from_millis(120)) {
             Ok((path, Ok(fingerprint))) => {
                 cache.put(&path, fingerprint.clone());
                 cached.push((path, fingerprint));
                 done += 1;
-                if done % 6 == 0 || done == total {
+                unsaved += 1;
+                if done % 8 == 0 || done == total {
                     let _ = tx.send(VisionMsg::Progress { done, total });
                 }
-                if last_save.elapsed() >= std::time::Duration::from_secs(15) {
+                if unsaved >= CACHE_SAVE_MIN_NEW && last_save.elapsed() >= CACHE_SAVE_INTERVAL {
                     cache.save();
+                    unsaved = 0;
                     last_save = std::time::Instant::now();
                 }
             }
             Ok((_, Err(_))) => {
                 failed += 1;
                 done += 1;
-                if done % 6 == 0 || done == total {
+                if done % 8 == 0 || done == total {
                     let _ = tx.send(VisionMsg::Progress { done, total });
                 }
             }
@@ -609,7 +885,48 @@ fn run_analysis(
     let _ = tx.send(VisionMsg::Finished(report));
 }
 
+fn fingerprint_entry_from_bytes(
+    entry: &VisionEntry,
+    bytes: &[u8],
+    needs_content_hash: bool,
+) -> Result<Fingerprint, String> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| format!("无法识别图片格式：{error}"))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
+        .map_err(|error| format!("无法解码图片：{error}"))?;
+    let oriented = apply_orientation(decoded, entry.orientation);
+    let (mut width, mut height) = (entry.width, entry.height);
+    if width == 0 || height == 0 {
+        width = oriented.width();
+        height = oriented.height();
+    } else if (5..=8).contains(&entry.orientation) {
+        std::mem::swap(&mut width, &mut height);
+    }
+    let features = fingerprint_image(&oriented, width, height);
+    drop(oriented);
+    // 复用同一份内存字节直接算 SHA-256，彻底消灭 SMB 二次重读整文件
+    let content_hash = needs_content_hash.then(|| sha256_bytes(bytes));
+    Ok(Fingerprint {
+        size: entry.size,
+        modified_ns: entry.modified_ns,
+        content_hash,
+        features,
+    })
+}
+
 fn fingerprint_entry(entry: &VisionEntry, needs_content_hash: bool) -> Result<Fingerprint, String> {
+    if entry.size <= SINGLE_READ_MAX_BYTES
+        && let Ok(bytes) = fs::read(&entry.path)
+    {
+        return fingerprint_entry_from_bytes(entry, &bytes, needs_content_hash);
+    }
     let decoded = decode_full_source(&entry.path)?;
     let oriented = apply_orientation(decoded, entry.orientation);
     let (mut width, mut height) = (entry.width, entry.height);
