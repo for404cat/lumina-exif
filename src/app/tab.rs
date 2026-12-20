@@ -19,8 +19,21 @@ pub const DUPLICATES_WATERFALL_CHUNK: usize = 24;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ViewTab {
     Browse,
+    Studio,
     Stats,
     Duplicates,
+}
+
+/// 批量工作台 O(1) 选区摘要缓存：仅在选区或 entries 集合变更时重算一次，
+/// 彻底根治全选 39,496 个文件后每帧深拷贝 PathBuf / MediaEntry 导致的严重卡顿。
+#[derive(Clone, Debug, Default)]
+pub struct BatchSelectionSummary {
+    pub revision: u64,
+    pub total_count: usize,
+    pub total_bytes: u64,
+    pub writable_count: usize,
+    pub image_count: usize,
+    pub preview_indices: Vec<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -345,6 +358,8 @@ pub struct FolderTab {
     pub selected: Option<PathBuf>,
     pub selected_set: BTreeSet<PathBuf>,
     pub selection_anchor: Option<PathBuf>,
+    pub selection_revision: u64,
+    pub batch_summary: Option<BatchSelectionSummary>,
     pub browse_columns: usize,
     pub batch_draft: BatchEditDraft,
     pub edit_map: MapViewState,
@@ -427,6 +442,8 @@ impl FolderTab {
             selected: None,
             selected_set: BTreeSet::new(),
             selection_anchor: None,
+            selection_revision: 1,
+            batch_summary: None,
             browse_columns: 2,
             batch_draft: BatchEditDraft::default(),
             edit_map: MapViewState::default(),
@@ -512,11 +529,82 @@ impl FolderTab {
         self.selected_set.len() >= 2
     }
 
+    pub fn mark_selection_dirty(&mut self) {
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        self.batch_summary = None;
+    }
+
+    pub fn batch_selection_summary(&mut self) -> BatchSelectionSummary {
+        if let Some(cached) = &self.batch_summary
+            && cached.revision == self.selection_revision
+        {
+            return cached.clone();
+        }
+        let mut total_count = 0usize;
+        let mut total_bytes = 0u64;
+        let mut writable_count = 0usize;
+        let mut image_count = 0usize;
+        let mut preview_indices = Vec::with_capacity(40);
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if !self.selected_set.contains(&entry.path) {
+                continue;
+            }
+            total_count += 1;
+            total_bytes += entry.size;
+            if entry.kind == crate::model::MediaKind::Image {
+                image_count += 1;
+                if crate::model::is_writable_extension(&entry.ext) {
+                    writable_count += 1;
+                }
+            }
+            if preview_indices.len() < 40 {
+                preview_indices.push(idx);
+            }
+        }
+        let summary = BatchSelectionSummary {
+            revision: self.selection_revision,
+            total_count,
+            total_bytes,
+            writable_count,
+            image_count,
+            preview_indices,
+        };
+        self.batch_summary = Some(summary.clone());
+        summary
+    }
+
+    pub fn selected_paths_vec(&self) -> Vec<PathBuf> {
+        self.selected_set.iter().cloned().collect()
+    }
+
+    pub fn selected_writable_paths(&self) -> Vec<PathBuf> {
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.kind == crate::model::MediaKind::Image
+                    && crate::model::is_writable_extension(&e.ext)
+                    && self.selected_set.contains(&e.path)
+            })
+            .map(|e| e.path.clone())
+            .collect()
+    }
+
+    pub fn selected_image_paths(&self) -> Vec<PathBuf> {
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.kind == crate::model::MediaKind::Image && self.selected_set.contains(&e.path)
+            })
+            .map(|e| e.path.clone())
+            .collect()
+    }
+
     pub fn set_single_selection(&mut self, path: PathBuf) {
         self.selected_set.clear();
         self.selected_set.insert(path.clone());
         self.selection_anchor = Some(path.clone());
         self.selected = Some(path);
+        self.mark_selection_dirty();
     }
 
     pub fn clear_selection(&mut self) {
@@ -525,6 +613,7 @@ impl FolderTab {
         self.selection_anchor = None;
         self.details = None;
         self.details_request = None;
+        self.mark_selection_dirty();
     }
 
     pub fn toggle_multi_selection(&mut self, path: &Path) {
@@ -534,11 +623,13 @@ impl FolderTab {
                 if self.selected.as_deref() == Some(path) {
                     self.selected = self.selected_set.iter().next().cloned();
                 }
+                self.mark_selection_dirty();
             }
         } else {
             self.selected_set.insert(path.to_path_buf());
             self.selected = Some(path.to_path_buf());
             self.selection_anchor = Some(path.to_path_buf());
+            self.mark_selection_dirty();
         }
     }
 
@@ -571,6 +662,7 @@ impl FolderTab {
             self.selected_set.insert(self.entries[idx].path.clone());
         }
         self.selected = Some(target.to_path_buf());
+        self.mark_selection_dirty();
     }
 
     pub fn select_all_filtered(&mut self) {
@@ -583,6 +675,7 @@ impl FolderTab {
         {
             self.selected = Some(self.entries[first].path.clone());
         }
+        self.mark_selection_dirty();
     }
 
     pub fn selected_entry(&self) -> Option<&MediaEntry> {
@@ -641,6 +734,7 @@ impl FolderTab {
         self.favorites_dirty = true;
         self.folder_groups_dirty = true;
         self.stats_dirty = true;
+        self.mark_selection_dirty();
         if let Some(report) = &self.vision_report {
             self.vision_report = Some(report.without_paths(removed));
         }
@@ -734,5 +828,60 @@ mod tests {
         assert_eq!(count, 4);
         assert!(draft.apply_make && draft.make == "Panasonic");
         assert!(draft.apply_gps && draft.gps_latitude == "36.0663");
+    }
+
+    #[test]
+    fn batch_selection_summary_caches_and_invalidates_on_change() {
+        let mut tab = FolderTab::new(1, PathBuf::from("D:/p"), PathBuf::from("D:/p"));
+        let make_entry = |name: &str, ext: &str, size: u64, kind| MediaEntry {
+            path: PathBuf::from(format!("D:/p/{name}")),
+            name: name.to_string(),
+            ext: ext.to_string(),
+            kind,
+            size,
+            modified: None,
+            image: None,
+            video: None,
+            read_error: None,
+        };
+        tab.entries.push(make_entry(
+            "a.jpg",
+            "jpg",
+            1000,
+            crate::model::MediaKind::Image,
+        ));
+        tab.entries.push(make_entry(
+            "b.mp4",
+            "mp4",
+            5000,
+            crate::model::MediaKind::Video,
+        ));
+        tab.entries.push(make_entry(
+            "c.png",
+            "png",
+            2000,
+            crate::model::MediaKind::Image,
+        ));
+        tab.filtered = vec![0, 1, 2];
+
+        tab.select_all_filtered();
+        let s1 = tab.batch_selection_summary();
+        assert_eq!(s1.total_count, 3);
+        assert_eq!(s1.total_bytes, 8000);
+        assert_eq!(s1.writable_count, 2);
+        assert_eq!(s1.image_count, 2);
+        assert_eq!(s1.preview_indices, vec![0, 1, 2]);
+        let rev1 = s1.revision;
+
+        // 未变动选区直接命中同一 revision 缓存
+        let s2 = tab.batch_selection_summary();
+        assert_eq!(s2.revision, rev1);
+
+        // 切换选区后立即失效并重新计算
+        tab.toggle_multi_selection(Path::new("D:/p/b.mp4"));
+        let s3 = tab.batch_selection_summary();
+        assert_ne!(s3.revision, rev1);
+        assert_eq!(s3.total_count, 2);
+        assert_eq!(s3.total_bytes, 3000);
     }
 }

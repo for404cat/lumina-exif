@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use eframe::egui::{
-    self, Align2, Color32, FontId, Frame, Id, Margin, Order, Pos2, Rect, Response, RichText, Sense,
-    Stroke, StrokeKind, Ui, Vec2,
+    self, Align, Align2, Color32, FontId, Frame, Id, Layout, Margin, Order, Pos2, Rect, Response,
+    RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 use crate::i18n;
@@ -821,6 +821,35 @@ pub fn divider(ui: &mut Ui) {
     ui.painter().rect_filled(rect, 0, p.border);
 }
 
+/// 防碰撞左右分栏行：先由右侧控件（从右到左排列）精确占位，再将剩余宽度严格锁给左侧内容并裁剪防溢出，
+/// 彻底根治长文件名/长目录名冲进右侧按钮叠字打架的问题。
+pub fn split_row(
+    ui: &mut Ui,
+    height: f32,
+    right: impl FnOnce(&mut Ui),
+    left: impl FnOnce(&mut Ui),
+) {
+    let total_w = ui.available_width().max(24.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(total_w, height),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            right(ui);
+            let left_w = (ui.available_width() - 6.0).max(16.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, height),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_max_width(left_w);
+                    let clip = ui.max_rect().intersect(ui.clip_rect());
+                    ui.set_clip_rect(clip);
+                    left(ui);
+                },
+            );
+        },
+    );
+}
+
 pub fn stroke_rect(ui: &Ui, rect: Rect, stroke: Stroke, radius: u8) {
     ui.painter()
         .rect_stroke(rect, radius, stroke, StrokeKind::Inside);
@@ -981,6 +1010,53 @@ mod tests {
         assert!(
             ambient_bg_idx < first_text,
             "背景纹理 (idx={ambient_bg_idx}) 必须严格位于面板文本 (idx={first_text}) 之前，禁止遮挡界面"
+        );
+    }
+
+    #[test]
+    fn split_row_never_overlaps_long_text_with_right_buttons() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        let long_name =
+            "12.10 MG Vre.KA 飞翼零式改超长文件夹名称测试_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789";
+        let mut left_rect = Rect::NOTHING;
+        let mut right_union = Rect::NOTHING;
+        let mut out = ctx.run_ui(raw.clone(), |root| {
+            egui::Panel::left("narrow-left")
+                .exact_size(260.0)
+                .show(root, |ui| {
+                    split_row(
+                        ui,
+                        24.0,
+                        |ui| {
+                            let r1 = btn_ghost(ui, "刷新").rect;
+                            let r2 = segment_chip(ui, "★ 37215", false).rect;
+                            let r3 = segment_chip(ui, "子目录", true).rect;
+                            right_union = r1.union(r2).union(r3);
+                        },
+                        |ui| {
+                            left_rect = ui
+                                .add(
+                                    egui::Label::new(RichText::new(long_name).size(14.0))
+                                        .truncate(),
+                                )
+                                .rect;
+                        },
+                    );
+                });
+        });
+        out.textures_delta.clear();
+        raw.time = Some(0.016);
+        assert!(
+            left_rect.is_positive() && right_union.is_positive(),
+            "左右区域都必须完成有效布局"
+        );
+        assert!(
+            left_rect.right() <= right_union.left() + 0.5,
+            "左侧长文本 ({left_rect:?}) 不得侵入右侧按钮区 ({right_union:?})"
         );
     }
 }

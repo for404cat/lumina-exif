@@ -936,19 +936,24 @@ fn show_workflow_section(
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| rule.logo_path.display().to_string());
-                    ui.horizontal(|ui| {
-                        widgets::pill(ui, &rule.keyword, p.ice);
-                        ui.label(RichText::new("→").size(11.0).color(p.coffee));
-                        ui.add(
-                            Label::new(RichText::new(&fname).size(11.0).color(p.muted)).truncate(),
-                        )
-                        .on_hover_text(rule.logo_path.display().to_string());
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    widgets::split_row(
+                        ui,
+                        20.0,
+                        |ui| {
                             if widgets::btn_ghost(ui, i18n::tr("移除", "Remove")).clicked() {
                                 *ctx.remove_brand_rule = Some(idx);
                             }
-                        });
-                    });
+                        },
+                        |ui| {
+                            widgets::pill(ui, &rule.keyword, p.ice);
+                            ui.label(RichText::new("→").size(11.0).color(p.coffee));
+                            ui.add(
+                                Label::new(RichText::new(&fname).size(11.0).color(p.muted))
+                                    .truncate(),
+                            )
+                            .on_hover_text(rule.logo_path.display().to_string());
+                        },
+                    );
                 }
             }
             ui.add_space(5.0);

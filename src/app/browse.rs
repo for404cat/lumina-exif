@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use eframe::egui::{
-    self, Align, Align2, Button, Color32, ComboBox, FontId, Frame, Label, Layout, Margin,
-    ProgressBar, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
+    self, Align2, Button, Color32, ComboBox, FontId, Frame, Label, Margin, ProgressBar, Rect,
+    RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
 };
 
 use crate::annotations::{CullStatus, PhotoAnnotation};
@@ -101,23 +101,11 @@ impl ExifStudioApp {
                     Stroke::new(1.0, p.border),
                 );
 
-                // Row 1: 目录标题 + 快捷开关
-                ui.horizontal(|ui| {
-                    let name = folder_title(&tab.folder);
-                    let full_path = tab.folder.display().to_string();
-                    let title_width = (ui.available_width() - 128.0).max(80.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(title_width, 22.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.add(
-                                Label::new(RichText::new(&name).size(14.5).strong().color(p.text))
-                                    .truncate(),
-                            )
-                            .hover_tip(full_path);
-                        },
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Row 1: 目录标题 + 快捷开关（使用 split_row 根治长目录名撞按钮）
+                widgets::split_row(
+                    ui,
+                    24.0,
+                    |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if widgets::btn_ghost(ui, i18n::tr("刷新", "Refresh"))
                             .hover_tip(i18n::tr("重新扫描文件夹 (F5)", "Rescan folder (F5)"))
@@ -154,8 +142,17 @@ impl ExifStudioApp {
                             tab.recursive = !tab.recursive;
                             recursive_changed = true;
                         }
-                    });
-                });
+                    },
+                    |ui| {
+                        let name = folder_title(&tab.folder);
+                        let full_path = tab.folder.display().to_string();
+                        ui.add(
+                            Label::new(RichText::new(&name).size(14.5).strong().color(p.text))
+                                .truncate(),
+                        )
+                        .hover_tip(full_path);
+                    },
+                );
 
                 ui.add_space(6.0);
 
@@ -195,12 +192,12 @@ impl ExifStudioApp {
 
                 ui.add_space(5.0);
 
-                // Row 3: 类型过滤胶囊
+                // Row 3: 类型过滤胶囊（支持自动换行，防止数万文件数字撑爆窄栏）
                 let total = tab.entries.len();
                 let images = tab.image_count;
                 let videos = total.saturating_sub(images);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                     if widgets::segment_chip(
                         ui,
                         &format!("{} {total}", i18n::tr("全部", "All")),
@@ -300,18 +297,10 @@ impl ExifStudioApp {
                         .corner_radius(8)
                         .inner_margin(Margin::symmetric(9, 4))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(if i18n::is_en() {
-                                        format!("{} selected", tab.selected_set.len())
-                                    } else {
-                                        format!("已选 {} 项", tab.selected_set.len())
-                                    })
-                                    .size(11.5)
-                                    .strong()
-                                    .color(p.ice),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            widgets::split_row(
+                                ui,
+                                22.0,
+                                |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     if widgets::btn_ghost(ui, i18n::tr("取消多选", "Clear"))
                                         .clicked()
@@ -323,8 +312,23 @@ impl ExifStudioApp {
                                     {
                                         select_all = true;
                                     }
-                                });
-                            });
+                                },
+                                |ui| {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(if i18n::is_en() {
+                                                format!("{} selected", tab.selected_set.len())
+                                            } else {
+                                                format!("已选 {} 项", tab.selected_set.len())
+                                            })
+                                            .size(11.5)
+                                            .strong()
+                                            .color(p.ice),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
                         });
                 }
 
@@ -517,7 +521,7 @@ impl ExifStudioApp {
             if let Some(primary) = tab.selected.clone() {
                 tab.set_single_selection(primary);
             } else {
-                tab.selected_set.clear();
+                tab.clear_selection();
             }
         }
         if let Some(path) = star_toggle {

@@ -55,22 +55,10 @@ impl ExifStudioApp {
             .hover_tip(&entry.name);
         });
         let path = entry.path.display().to_string();
-        let actions_width = if entry.kind == MediaKind::Video {
-            280.0
-        } else {
-            290.0
-        };
-        let path_width = (ui.available_width() - actions_width).max(120.0);
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(path_width, 28.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.add(Label::new(RichText::new(&path).size(10.5).color(p.coffee)).truncate())
-                        .hover_tip(path);
-                },
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        widgets::split_row(
+            ui,
+            28.0,
+            |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if entry.kind == MediaKind::Video {
                     if widgets::btn_amber(ui, i18n::tr("播放", "Play"))
@@ -100,8 +88,12 @@ impl ExifStudioApp {
                 {
                     reveal = true;
                 }
-            });
-        });
+            },
+            |ui| {
+                ui.add(Label::new(RichText::new(&path).size(10.5).color(p.coffee)).truncate())
+                    .hover_tip(path);
+            },
+        );
         if let Some(ann) = self.annotations.get(&entry.path) {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -374,6 +366,18 @@ impl ExifStudioApp {
                 ui.add_space(6.0);
                 widgets::pill(ui, i18n::tr("有未保存修改", "Unsaved"), p.amber);
             }
+            if entry.kind == MediaKind::Image {
+                ui.add_space(8.0);
+                if widgets::btn_tinted(ui, i18n::tr("个性水印 / 画框", "Frames & Marks"), p.amber)
+                    .hover_tip(i18n::tr(
+                        "进入个性水印/画框工作台，生成带品牌徽章的参数画框或 v2 隐写水印",
+                        "Open Frames & Marks studio for EXIF frames and invisible watermarks",
+                    ))
+                    .clicked()
+                {
+                    tab.view = super::tab::ViewTab::Studio;
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if entry.kind == MediaKind::Video {
                     ui.label(
@@ -403,14 +407,10 @@ impl ExifStudioApp {
         let mut watermark = false;
         let mut open_frame = false;
         let mut extract_template = false;
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(i18n::tr("文件信息", "File Info"))
-                    .size(14.5)
-                    .strong()
-                    .color(p.text),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        widgets::split_row(
+            ui,
+            26.0,
+            |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if widgets::btn_ghost(ui, i18n::tr("复制全部", "Copy All")).clicked() {
                     copy = true;
@@ -425,7 +425,7 @@ impl ExifStudioApp {
                     {
                         watermark = true;
                     }
-                    if widgets::btn_ghost(ui, i18n::tr("画框水印", "Frame"))
+                    if widgets::btn_tinted(ui, i18n::tr("画框水印", "Frame"), p.amber)
                         .hover_tip(i18n::tr(
                             "读取 EXIF 自动生成自定义商标参数画框（支持明暗双水印）",
                             "Generate EXIF parameter frame with custom brand/private logos",
@@ -449,8 +449,19 @@ impl ExifStudioApp {
                         extract_template = true;
                     }
                 }
-            });
-        });
+            },
+            |ui| {
+                ui.add(
+                    Label::new(
+                        RichText::new(i18n::tr("文件信息", "File Info"))
+                            .size(14.5)
+                            .strong()
+                            .color(p.text),
+                    )
+                    .truncate(),
+                );
+            },
+        );
         ui.add_space(6.0);
         widgets::card(ui, |ui| {
             info_row(ui, i18n::tr("文件名", "Filename"), &entry.name);
@@ -1167,21 +1178,13 @@ impl ExifStudioApp {
     }
 
     /// 批量工作台：批量 EXIF 写入、隐私脱敏、清单导出、以及带二次确认的「全部删除所选」。
+    /// 渲染路径全程复用 O(1) 选区摘要缓存，全选数万文件依然保持 60 帧丝滑响应。
     pub(super) fn show_batch_workbench(&mut self, ui: &mut Ui, tab: &mut FolderTab) {
         let p = widgets::palette(ui);
-        let selected_paths: Vec<PathBuf> = tab.selected_set.iter().cloned().collect();
-        let selected_entries: Vec<MediaEntry> = selected_paths
-            .iter()
-            .filter_map(|path| tab.entry_by_path(path).cloned())
-            .collect();
-        let total_count = selected_entries.len();
-        let total_bytes: u64 = selected_entries.iter().map(|e| e.size).sum();
-        let writable_paths: Vec<PathBuf> = selected_entries
-            .iter()
-            .filter(|e| e.kind == MediaKind::Image && is_writable_extension(&e.ext))
-            .map(|e| e.path.clone())
-            .collect();
-        let writable_count = writable_paths.len();
+        let summary = tab.batch_selection_summary();
+        let total_count = summary.total_count;
+        let total_bytes = summary.total_bytes;
+        let writable_count = summary.writable_count;
 
         let mut apply_batch = false;
         let mut quick_strip_gps = false;
@@ -1262,10 +1265,10 @@ impl ExifStudioApp {
                         {
                             star_all = Some(true);
                         }
-                        if widgets::btn_tinted(ui, i18n::tr("批量画框出图", "Batch Frame"), p.ice)
+                        if widgets::btn_tinted(ui, i18n::tr("批量画框出图", "Batch Frame"), p.amber)
                             .hover_tip(i18n::tr(
-                                "按各自真实 EXIF 批量生成自定义商标参数画框",
-                                "Batch generate EXIF frames with logos for selected images",
+                                "进入个性水印/画框工作台，按各自真实 EXIF 批量生成自定义商标参数画框",
+                                "Open Frames & Marks studio to batch-generate EXIF frames",
                             ))
                             .clicked()
                         {
@@ -1750,14 +1753,15 @@ impl ExifStudioApp {
                             format!("显示前 {} / {total_count} 项", total_count.min(40))
                         },
                     );
-                    for entry in selected_entries.iter().take(40) {
-                        ui.horizontal(|ui| {
-                            widgets::pill(ui, &entry.format_label(), p.coffee);
-                            ui.add(
-                                Label::new(RichText::new(&entry.name).size(12.0).color(p.text))
-                                    .truncate(),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for &entry_idx in &summary.preview_indices {
+                        let Some(entry) = tab.entries.get(entry_idx) else {
+                            continue;
+                        };
+                        widgets::split_row(
+                            ui,
+                            22.0,
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.label(
                                     RichText::new(entry.size_label())
                                         .size(11.0)
@@ -1772,8 +1776,16 @@ impl ExifStudioApp {
                                             .color(p.coffee),
                                     );
                                 }
-                            });
-                        });
+                            },
+                            |ui| {
+                                widgets::pill(ui, &entry.format_label(), p.coffee);
+                                ui.add(
+                                    Label::new(RichText::new(&entry.name).size(12.0).color(p.text))
+                                        .truncate(),
+                                )
+                                .hover_tip(&entry.name);
+                            },
+                        );
                         ui.add_space(2.0);
                     }
                 });
@@ -1788,10 +1800,11 @@ impl ExifStudioApp {
             self.settings_draft.backup = backup;
             self.settings.save();
         }
-        if request_delete && !selected_paths.is_empty() {
+        if request_delete && total_count > 0 {
+            let paths = tab.selected_paths_vec();
             self.pending_delete = Some(DeleteRequest {
                 tab_id: tab.id,
-                paths: selected_paths.clone(),
+                paths,
                 total_bytes,
                 title: if i18n::is_en() {
                     format!("Delete {total_count} Selected Files")
@@ -1807,7 +1820,8 @@ impl ExifStudioApp {
                 .as_ref()
                 .map(|r| r.preferred.clone())
                 .unwrap_or_default();
-            for path in &selected_paths {
+            let paths = tab.selected_paths_vec();
+            for path in &paths {
                 let is_auto = auto_preferred.contains(path);
                 let current = self.ratings.is_favorite(path, is_auto);
                 if current != mark {
@@ -1839,7 +1853,11 @@ impl ExifStudioApp {
                 .set_file_name(&default_name)
                 .save_file()
             {
-                let refs: Vec<&MediaEntry> = selected_entries.iter().collect();
+                let refs: Vec<&MediaEntry> = tab
+                    .entries
+                    .iter()
+                    .filter(|e| tab.selected_set.contains(&e.path))
+                    .collect();
                 let res = if export_csv {
                     export_manifest_csv(&refs, include_sha256, &output)
                 } else {
@@ -1859,18 +1877,21 @@ impl ExifStudioApp {
             }
         }
         if quick_strip_privacy {
+            let writable_paths = tab.selected_writable_paths();
             let strip_draft = super::tab::BatchEditDraft {
                 strip_all_privacy: true,
                 ..Default::default()
             };
             self.execute_batch_exif(tab, &writable_paths, &strip_draft);
         } else if quick_strip_gps {
+            let writable_paths = tab.selected_writable_paths();
             let strip_draft = super::tab::BatchEditDraft {
                 clear_gps: true,
                 ..Default::default()
             };
             self.execute_batch_exif(tab, &writable_paths, &strip_draft);
         } else if apply_batch {
+            let writable_paths = tab.selected_writable_paths();
             let draft = tab.batch_draft.clone();
             self.execute_batch_exif(tab, &writable_paths, &draft);
         }
@@ -1894,11 +1915,7 @@ impl ExifStudioApp {
             );
         }
         if open_batch_frame {
-            let image_paths: Vec<PathBuf> = selected_entries
-                .iter()
-                .filter(|e| e.kind == MediaKind::Image)
-                .map(|e| e.path.clone())
-                .collect();
+            let image_paths = tab.selected_image_paths();
             if image_paths.is_empty() {
                 self.set_toast(
                     ToastKind::Info,
@@ -1908,14 +1925,14 @@ impl ExifStudioApp {
                     ),
                 );
             } else {
-                self.open_frame_dialog(tab, image_paths);
+                tab.view = super::tab::ViewTab::Studio;
             }
         }
         if clear_multi {
             if let Some(primary) = tab.selected.clone() {
                 tab.set_single_selection(primary);
             } else {
-                tab.selected_set.clear();
+                tab.clear_selection();
             }
         }
     }
