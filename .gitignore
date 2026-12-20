@@ -3,6 +3,7 @@
 /samples
 /samples2
 /_shots
+/perf_logs
 
 .DS_Store
 Thumbs.db
