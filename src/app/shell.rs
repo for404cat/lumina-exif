@@ -331,17 +331,27 @@ impl ExifStudioApp {
                     .inner_margin(Margin::symmetric(16, 4)),
             )
             .show(root, |ui| {
-                ui.horizontal_centered(|ui| {
-                    if scanning {
-                        ui.spinner();
-                    }
-                    ui.label(RichText::new(left).size(11.0).color(p.muted));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                widgets::split_row(
+                    ui,
+                    19.0,
+                    |ui| {
                         if !right.is_empty() {
-                            ui.label(RichText::new(right).size(10.5).color(p.coffee));
+                            ui.add(
+                                egui::Label::new(RichText::new(right).size(10.5).color(p.coffee))
+                                    .truncate(),
+                            );
                         }
-                    });
-                });
+                    },
+                    |ui| {
+                        if scanning {
+                            ui.spinner();
+                        }
+                        ui.add(
+                            egui::Label::new(RichText::new(left).size(11.0).color(p.muted))
+                                .truncate(),
+                        );
+                    },
+                );
             });
     }
 
@@ -449,16 +459,194 @@ impl ExifStudioApp {
             self.choose_folder(ui.ctx());
         }
     }
+
+    /// 仅在首次启动或首次升级到新版本时展示的轻导览浮卡，支持点击能力直达、右上角 ×、一键跳过或 Esc 彻底打断退出。
+    pub(super) fn show_onboarding_overlay(&mut self, ctx: &egui::Context) {
+        if !self.show_onboarding_guide {
+            return;
+        }
+        let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let p = widgets::palette_ctx(ctx);
+        let mut dismiss = esc;
+        let mut jump_view: Option<ViewTab> = None;
+
+        egui::Window::new(i18n::tr(
+            "欢迎使用 Lumina EXIF · 新功能速览",
+            "Welcome to Lumina EXIF · What's New",
+        ))
+        .id(Id::unique("onboarding-guide-modal"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .collapsible(false)
+        .resizable(false)
+        .fixed_size(Vec2::new(620.0, 336.0))
+        .show(ctx, |ui| {
+            ui.set_min_width(600.0);
+            ui.set_max_width(600.0);
+            ui.label(
+                RichText::new(i18n::tr(
+                    "核心亮点已为你置顶，此引导仅在首次启动或版本升级时出现一次，可随时一键跳过。",
+                    "Key features at a glance — shown once per install/upgrade and skippable anytime.",
+                ))
+                .size(11.5)
+                .color(p.coffee),
+            );
+            ui.add_space(10.0);
+            ui.columns(2, |cols| {
+                if onboarding_tile(
+                    &mut cols[0],
+                    i18n::tr("个性水印 / 画框工坊", "Frames & Marks Studio"),
+                    i18n::tr(
+                        "顶栏独立工作台 · 15 套原创品牌徽章 · 仅用私有 Logo · 轻量双水印",
+                        "Top-bar studio · 15 original emblems · private logo · dual watermarks",
+                    ),
+                    p.amber,
+                ) {
+                    jump_view = Some(ViewTab::Studio);
+                    dismiss = true;
+                }
+                cols[0].add_space(8.0);
+                if onboarding_tile(
+                    &mut cols[0],
+                    i18n::tr("互动开源摄影足迹地图", "GPS Footprint Map"),
+                    i18n::tr(
+                        "统计页接入 5 样式免 Key 开源地图，自动框选坐标并双向点击定位",
+                        "5-style keyless open map in Stats with auto-fit & click-to-locate",
+                    ),
+                    p.teal,
+                ) {
+                    jump_view = Some(ViewTab::Stats);
+                    dismiss = true;
+                }
+
+                if onboarding_tile(
+                    &mut cols[1],
+                    i18n::tr("多线程批量 EXIF 与脱敏", "Parallel Batch EXIF"),
+                    i18n::tr(
+                        "多选全选 0 卡顿缓存 · 时间偏移 · 隐私脱敏 · 回收站安全确认",
+                        "Cached multi-select · time shifts · privacy scrub · Trash safety",
+                    ),
+                    p.ice,
+                ) {
+                    jump_view = Some(ViewTab::Browse);
+                    dismiss = true;
+                }
+                cols[1].add_space(8.0);
+                if onboarding_tile(
+                    &mut cols[1],
+                    i18n::tr("v2 查重与自动选片", "v2 Dedupe & Auto-Cull"),
+                    i18n::tr(
+                        "SMB 流水线预读提速 · 1600px 高清对比 · 双向 AI 插件接口",
+                        "Pipelined SMB reads · 1600 px compare · lumina-plugin/1 API",
+                    ),
+                    p.green,
+                ) {
+                    jump_view = Some(ViewTab::Duplicates);
+                    dismiss = true;
+                }
+            });
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .size(10.5)
+                        .monospace()
+                        .color(p.coffee),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if widgets::btn_primary(ui, i18n::tr("开始使用", "Got It")).clicked() {
+                        dismiss = true;
+                    }
+                    if widgets::btn_ghost(ui, i18n::tr("一键跳过 / 不再提示", "Skip & Don't Show Again"))
+                        .clicked()
+                    {
+                        dismiss = true;
+                    }
+                });
+            });
+        });
+
+        if dismiss {
+            self.show_onboarding_guide = false;
+            let ver = env!("CARGO_PKG_VERSION").to_string();
+            if self.settings.last_seen_guide_version != ver {
+                self.settings.last_seen_guide_version = ver.clone();
+                self.settings_draft.last_seen_guide_version = ver;
+                self.settings.save();
+            }
+            if let Some(view) = jump_view
+                && let Some(idx) = self.active
+                && let Some(tab) = self.tabs.get_mut(idx)
+            {
+                tab.view = view;
+                tab.bump_transition();
+                if view == ViewTab::Stats {
+                    tab.stats_dirty = true;
+                } else if view == ViewTab::Duplicates {
+                    tab.duplicates_page = 0;
+                    tab.duplicates_loaded = super::tab::DUPLICATES_WATERFALL_CHUNK;
+                    tab.duplicates_scroll_top = true;
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn onboarding_tile(ui: &mut Ui, title: &str, desc: &str, accent: Color32) -> bool {
+    let p = widgets::palette(ui);
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 86.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let fill = if resp.hovered() {
+        p.surface_hover
+    } else {
+        p.surface_soft
+    };
+    let border = if resp.hovered() { accent } else { p.border };
+    ui.painter().rect_filled(rect, 10, fill);
+    ui.painter()
+        .rect_stroke(rect, 10, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    ui.painter().rect_filled(
+        Rect::from_min_size(
+            rect.left_top() + Vec2::new(12.0, 14.0),
+            Vec2::new(3.5, 20.0),
+        ),
+        2,
+        accent,
+    );
+    ui.painter().text(
+        rect.left_top() + Vec2::new(24.0, 24.0),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(13.5),
+        p.text,
+    );
+    let mut job = egui::text::LayoutJob::simple(
+        desc.to_string(),
+        FontId::proportional(11.0),
+        p.muted,
+        (w - 28.0).max(80.0),
+    );
+    job.wrap.max_rows = 2;
+    let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+    ui.painter()
+        .galley(rect.left_top() + Vec2::new(14.0, 44.0), galley, p.muted);
+    resp.clicked()
 }
 
 fn view_switch(ui: &mut Ui, current: ViewTab) -> Option<ViewTab> {
     let p = widgets::palette(ui);
-    let items: [(&str, ViewTab); 3] = [
+    let items: [(&str, ViewTab); 4] = [
         (i18n::tr("浏览", "Browse"), ViewTab::Browse),
+        (i18n::tr("个性水印/画框", "Frames"), ViewTab::Studio),
         (i18n::tr("统计", "Stats"), ViewTab::Stats),
         (i18n::tr("查重", "Duplicates"), ViewTab::Duplicates),
     ];
-    let segment = if i18n::is_en() { 82.0 } else { 64.0 };
+    let segment = if i18n::is_en() { 76.0 } else { 88.0 };
     let height = 30.0;
     let (rect, _) = ui.allocate_exact_size(
         Vec2::new(segment * items.len() as f32 + 6.0, height),
@@ -674,11 +862,20 @@ fn tab_chip(ui: &mut Ui, tab: &FolderTab, active: bool) -> (bool, bool) {
             egui::Pos2::new(title_x, rect.top()),
             egui::Pos2::new(close_rect.left() - 4.0, rect.bottom()),
         );
-        ui.painter().with_clip_rect(text_clip).text(
-            egui::Pos2::new(title_x, rect.center().y),
-            Align2::LEFT_CENTER,
+        let mut job = egui::text::LayoutJob::simple_singleline(
             folder_title(&tab.folder),
             FontId::proportional(12.0),
+            if active { p.text } else { p.muted },
+        );
+        job.wrap.max_width = text_clip.width().max(12.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = false;
+        job.wrap.overflow_character = Some('…');
+        let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+        let text_pos = egui::Pos2::new(title_x, rect.center().y - galley.size().y * 0.5);
+        ui.painter().with_clip_rect(text_clip).galley(
+            text_pos,
+            galley,
             if active { p.text } else { p.muted },
         );
         ui.painter().text(

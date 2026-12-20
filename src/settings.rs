@@ -139,6 +139,7 @@ pub struct Settings {
     pub api_allow_annotations: bool,
     pub api_port: u16,
     pub api_token: String,
+    pub last_seen_guide_version: String,
 }
 
 impl Default for Settings {
@@ -170,6 +171,7 @@ impl Default for Settings {
             api_allow_annotations: true,
             api_port: DEFAULT_API_PORT,
             api_token: String::new(),
+            last_seen_guide_version: String::new(),
         }
     }
 }

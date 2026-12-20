@@ -7,6 +7,7 @@ mod lightbox;
 mod settings;
 mod shell;
 mod stats;
+mod studio;
 mod tab;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -219,6 +220,8 @@ pub struct ExifStudioApp {
     pub(super) show_settings: bool,
     pub(super) watermark_dialog: Option<WatermarkDialog>,
     pub(super) frame_dialog: Option<FrameWatermarkDialog>,
+    studio: studio::StudioState,
+    pub(super) show_onboarding_guide: bool,
     pub(super) pending_open_video: Option<PathBuf>,
     pub(super) pending_quarantine: Option<QuarantineRequest>,
     pub(super) pending_delete: Option<DeleteRequest>,
@@ -280,6 +283,8 @@ impl ExifStudioApp {
         let annotations_seen_rev = annotations.revision();
         let watermark_index = WatermarkIndex::load();
         let vision_cache = Arc::new(VisionCache::load(vision_cache_path(&cache_root)));
+        let show_onboarding_guide = settings.last_seen_guide_version != env!("CARGO_PKG_VERSION");
+        let studio = studio::StudioState::from_settings(&settings);
         let mut app = Self {
             tabs: Vec::new(),
             active: None,
@@ -314,6 +319,8 @@ impl ExifStudioApp {
             show_settings: false,
             watermark_dialog: None,
             frame_dialog: None,
+            studio,
+            show_onboarding_guide,
             pending_open_video: None,
             pending_quarantine: None,
             pending_delete: None,
@@ -1367,8 +1374,9 @@ impl ExifStudioApp {
 
         let views = [
             (egui::Key::Num1, ViewTab::Browse),
-            (egui::Key::Num2, ViewTab::Stats),
-            (egui::Key::Num3, ViewTab::Duplicates),
+            (egui::Key::Num2, ViewTab::Studio),
+            (egui::Key::Num3, ViewTab::Stats),
+            (egui::Key::Num4, ViewTab::Duplicates),
         ];
         let mut requested_view = None;
         for (key, view) in views {
@@ -2456,7 +2464,7 @@ impl ExifStudioApp {
 
     fn show_workspace_for(&mut self, root: &mut Ui, tab: &mut FolderTab, is_active: bool) {
         self.sync_tab_content(tab, is_active);
-        if tab.view == ViewTab::Browse {
+        if matches!(tab.view, ViewTab::Browse | ViewTab::Studio) {
             self.show_left_panel(root, tab);
         }
         let view_t = widgets::transition_progress(
@@ -2476,6 +2484,7 @@ impl ExifStudioApp {
                 }
                 match tab.view {
                     ViewTab::Browse => self.central_browse(ui, tab),
+                    ViewTab::Studio => self.central_studio(ui, tab),
                     ViewTab::Stats => self.central_stats(ui, tab),
                     ViewTab::Duplicates => self.central_duplicates(ui, tab),
                 }
@@ -2583,6 +2592,7 @@ impl eframe::App for ExifStudioApp {
         self.poll_vision(&ctx);
         self.poll_watermark(&ctx);
         self.poll_frame_dialog(&ctx);
+        self.poll_studio(&ctx);
         self.poll_images(&ctx);
         let cur_ann_rev = self.annotations.revision();
         if cur_ann_rev != self.annotations_seen_rev {
@@ -2636,6 +2646,7 @@ impl eframe::App for ExifStudioApp {
         }
 
         let non_lightbox_modal = self.show_settings
+            || self.show_onboarding_guide
             || self.watermark_dialog.is_some()
             || self.frame_dialog.is_some()
             || self.pending_action.is_some()
@@ -2653,6 +2664,7 @@ impl eframe::App for ExifStudioApp {
         }
 
         self.show_settings_window(&ctx);
+        self.show_onboarding_overlay(&ctx);
         self.show_watermark_dialog(&ctx);
         self.show_frame_dialog(&ctx);
         self.show_unsaved_dialog(&ctx);
@@ -2708,9 +2720,9 @@ impl eframe::App for ExifStudioApp {
         }
         self.publish_api(false);
 
-        let busy = self.tabs.iter().any(|tab| tab.scanning)
+        let vision_busy = self.tabs.iter().any(|tab| tab.vision.is_some());
+        let fast_busy = self.tabs.iter().any(|tab| tab.scanning)
             || self.tabs.iter().any(|tab| tab.details_request.is_some())
-            || self.tabs.iter().any(|tab| tab.vision.is_some())
             || self
                 .watermark_dialog
                 .as_ref()
@@ -2719,14 +2731,18 @@ impl eframe::App for ExifStudioApp {
                 .frame_dialog
                 .as_ref()
                 .is_some_and(|dialog| dialog.preview_busy || dialog.export_busy)
+            || self.studio.is_busy()
             || self.folder_picker.is_some()
             || !self.thumb_pending.is_empty()
             || !self.thumb_ready.is_empty()
             || !self.compare_pending.is_empty()
             || self.map_service.has_inflight()
             || self.preview.loading;
-        if busy {
+        if fast_busy {
             ctx.request_repaint_after(Duration::from_millis(80));
+        } else if vision_busy {
+            // 纯 CPU 视觉查重期间仅按 4 FPS 节流刷新进度条，彻底消除白吃 12–14% 的 GPU 3D 空转
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
         if self.api_dirty && self.api_server.is_some() {
             ctx.request_repaint_after(API_PUBLISH_INTERVAL);

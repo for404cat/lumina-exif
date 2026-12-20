@@ -15,6 +15,7 @@ fn main() -> eframe::Result<()> {
         match arg.as_str() {
             "--stats" => launch.initial_view = Some(ViewTab::Stats),
             "--duplicates" => launch.initial_view = Some(ViewTab::Duplicates),
+            "--studio" | "--watermark" => launch.initial_view = Some(ViewTab::Studio),
             "--light" => launch.theme_override = Some(ThemeMode::Light),
             "--dark" => launch.theme_override = Some(ThemeMode::Dark),
             "--en" => launch.lang_override = Some(Language::En),
