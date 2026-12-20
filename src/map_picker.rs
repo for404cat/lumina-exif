@@ -1783,7 +1783,7 @@ pub fn show_map_picker_modal(
                             }
                         }
                         if modal.state.search_busy {
-                            ui.spinner();
+                            widgets::spinner(ui, 15.0);
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

@@ -287,7 +287,8 @@ impl ExifStudioApp {
                     )
                 };
             }
-            if tab.view == ViewTab::Browse && tab.selected_set.len() <= 1 {
+            if matches!(tab.view, ViewTab::Browse | ViewTab::Studio) && tab.selected_set.len() <= 1
+            {
                 if let Some(entry) = tab.selected_entry() {
                     right_parts.push(widgets::truncate(&entry.name, 46));
                 }
@@ -344,7 +345,7 @@ impl ExifStudioApp {
                     },
                     |ui| {
                         if scanning {
-                            ui.spinner();
+                            widgets::spinner(ui, 12.0);
                         }
                         ui.add(
                             egui::Label::new(RichText::new(left).size(11.0).color(p.muted))

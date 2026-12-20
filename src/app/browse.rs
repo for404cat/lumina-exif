@@ -611,7 +611,7 @@ impl ExifStudioApp {
             ui.add_space(80.0);
             ui.vertical_centered(|ui| {
                 if tab.scanning {
-                    ui.spinner();
+                    widgets::spinner(ui, 22.0);
                     ui.add_space(10.0);
                     let message = if tab.scan_queued {
                         i18n::tr(

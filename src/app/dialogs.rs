@@ -684,7 +684,7 @@ impl ExifStudioApp {
                         extract_clicked = true;
                     }
                     if busy {
-                        ui.spinner();
+                        widgets::spinner(ui, 15.0);
                         ui.label(
                             RichText::new(i18n::tr("处理中…", "Working…"))
                                 .size(11.0)
@@ -807,7 +807,7 @@ impl ExifStudioApp {
                                         .color(p.text),
                                 );
                                 if dialog.preview_busy {
-                                    ui.spinner();
+                                    widgets::spinner(ui, 14.0);
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let name = dialog
@@ -1313,7 +1313,7 @@ impl ExifStudioApp {
                                     export_batch = true;
                                 }
                                 if busy {
-                                    ui.spinner();
+                                    widgets::spinner(ui, 16.0);
                                 }
                             });
                         },

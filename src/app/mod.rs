@@ -1464,12 +1464,12 @@ impl ExifStudioApp {
             return;
         }
 
-        // 浏览视图键盘导航
+        // 浏览与画框工坊视图共享左侧缩略图栏与键盘导航（含 Ctrl+A 全选当前筛选结果）
         if !typing
             && self
                 .tabs
                 .get(index)
-                .is_some_and(|t| t.view == ViewTab::Browse)
+                .is_some_and(|t| matches!(t.view, ViewTab::Browse | ViewTab::Studio))
         {
             let cols = self.tabs[index].browse_columns.max(1) as isize;
             let step: isize = if ctx

@@ -670,7 +670,10 @@ impl FolderTab {
         for &idx in &self.filtered {
             self.selected_set.insert(self.entries[idx].path.clone());
         }
-        if self.selected.is_none()
+        if self
+            .selected
+            .as_ref()
+            .is_none_or(|p| !self.selected_set.contains(p))
             && let Some(&first) = self.filtered.first()
         {
             self.selected = Some(self.entries[first].path.clone());

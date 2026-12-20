@@ -123,7 +123,7 @@ fn show_stats_view(
                             );
                         }
                         if scanning {
-                            ui.spinner();
+                            widgets::spinner(ui, 13.0);
                         }
                     });
                     ui.label(

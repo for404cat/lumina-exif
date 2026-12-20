@@ -278,7 +278,7 @@ impl ExifStudioApp {
                         Layout::top_down(Align::Center),
                         |ui| {
                             ui.add_space(60.0);
-                            ui.spinner();
+                            widgets::spinner(ui, 22.0);
                             ui.add_space(8.0);
                             ui.label(
                                 RichText::new(i18n::tr("正在生成预览…", "Generating preview…"))

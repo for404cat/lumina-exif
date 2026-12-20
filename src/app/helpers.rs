@@ -1087,7 +1087,7 @@ pub fn show_details_pending(ui: &mut Ui, loading: bool) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if loading {
-                ui.spinner();
+                widgets::spinner(ui, 15.0);
             }
             let message = if loading {
                 i18n::tr("正在读取文件元数据…", "Loading file metadata…")

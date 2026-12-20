@@ -474,7 +474,7 @@ impl ExifStudioApp {
                                     .color(p.text),
                             );
                             if self.studio.preview_busy {
-                                ui.spinner();
+                                widgets::spinner(ui, 14.0);
                             }
                         },
                     );
@@ -915,7 +915,7 @@ impl ExifStudioApp {
                             export_batch = true;
                         }
                         if busy {
-                            ui.spinner();
+                            widgets::spinner(ui, 16.0);
                         }
                     });
                 },

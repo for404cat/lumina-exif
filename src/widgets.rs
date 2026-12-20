@@ -850,6 +850,41 @@ pub fn split_row(
     );
 }
 
+/// 精确尺寸加载环：默认 `ui.spinner()` 会吃进 `interact_size.y`（28px），塞进 19px 状态栏或紧凑标题行会顶穿边框。
+/// 这里严格把几何外径锁在 `size` 内部并自带淡底轨，30 FPS 重绘既顺滑又省 GPU。
+pub fn spinner(ui: &mut Ui, size: f32) -> Response {
+    let side = size.max(10.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = palette(ui);
+        let painter = ui.painter();
+        let center = rect.center();
+        let stroke_w = (side * 0.135).clamp(1.3, 2.2);
+        let radius = (side * 0.5 - stroke_w * 0.65).max(2.5);
+        let track = color_soft(p.ice, if p.dark { 46 } else { 38 });
+        painter.circle_stroke(center, radius, Stroke::new(stroke_w, track));
+
+        let t = ui.input(|i| i.time);
+        let start = (t * 4.8) as f32;
+        let sweep = 105.0_f32.to_radians();
+        const SEGMENTS: usize = 20;
+        let points: Vec<Pos2> = (0..=SEGMENTS)
+            .map(|idx| {
+                let frac = idx as f32 / SEGMENTS as f32;
+                let angle = start + sweep * frac;
+                Pos2::new(
+                    center.x + radius * angle.cos(),
+                    center.y + radius * angle.sin(),
+                )
+            })
+            .collect();
+        painter.add(egui::Shape::line(points, Stroke::new(stroke_w, p.ice)));
+    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
+    response
+}
+
 pub fn stroke_rect(ui: &Ui, rect: Rect, stroke: Stroke, radius: u8) {
     ui.painter()
         .rect_stroke(rect, radius, stroke, StrokeKind::Inside);
@@ -1057,6 +1092,52 @@ mod tests {
         assert!(
             left_rect.right() <= right_union.left() + 0.5,
             "左侧长文本 ({left_rect:?}) 不得侵入右侧按钮区 ({right_union:?})"
+        );
+    }
+
+    #[test]
+    fn status_bar_spinner_stays_inside_compact_split_row() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, ThemeMode::Dark);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 200.0))),
+            ..Default::default()
+        };
+        let mut row_rect = Rect::NOTHING;
+        let mut spin_rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(raw, |root| {
+            egui::Panel::bottom("compact-status")
+                .exact_size(27.0)
+                .frame(Frame::new().inner_margin(Margin::symmetric(16, 4)))
+                .show(root, |ui| {
+                    let top = ui.cursor().top();
+                    row_rect = Rect::from_min_size(
+                        Pos2::new(ui.cursor().left(), top),
+                        Vec2::new(ui.available_width(), 19.0),
+                    );
+                    split_row(
+                        ui,
+                        19.0,
+                        |ui| {
+                            ui.label("API");
+                        },
+                        |ui| {
+                            spin_rect = spinner(ui, 12.0).rect;
+                            ui.label("正在发现文件… 已找到 31622 个");
+                        },
+                    );
+                });
+        });
+        out.textures_delta.clear();
+        assert!(spin_rect.is_positive(), "spinner 必须完成布局");
+        assert!(
+            spin_rect.height() <= 12.5,
+            "紧凑状态栏 spinner 高度 ({spin_rect:?}) 不得被 interact_size 撑大"
+        );
+        assert!(
+            spin_rect.top() >= row_rect.top() - 0.5
+                && spin_rect.bottom() <= row_rect.bottom() + 0.5,
+            "spinner ({spin_rect:?}) 必须严格落在 19px 状态栏行 ({row_rect:?}) 内"
         );
     }
 }
