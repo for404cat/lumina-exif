@@ -480,6 +480,8 @@ pub struct FolderTab {
     pub duplicates_page_input: String,
     pub duplicates_waterfall_heights: HashMap<usize, f32>,
     pub duplicates_waterfall_width_sig: u32,
+    pub stats_clusters_wheel_armed: bool,
+    pub stats_clusters_hover_at: Option<f64>,
 }
 
 impl FolderTab {
@@ -569,6 +571,8 @@ impl FolderTab {
             duplicates_page_input: String::new(),
             duplicates_waterfall_heights: HashMap::new(),
             duplicates_waterfall_width_sig: 0,
+            stats_clusters_wheel_armed: false,
+            stats_clusters_hover_at: None,
         }
     }
 

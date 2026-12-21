@@ -49,6 +49,8 @@ impl ExifStudioApp {
                 &mut tab.stats_map,
                 &mut tab.stats_map_sig,
                 &mut tab.stats_map_selected,
+                &mut tab.stats_clusters_wheel_armed,
+                &mut tab.stats_clusters_hover_at,
                 &mut export_csv,
                 &mut export_json,
                 &mut open_session,
@@ -197,6 +199,8 @@ fn show_stats_view(
     stats_map: &mut MapViewState,
     stats_map_sig: &mut u64,
     stats_map_selected: &mut Option<usize>,
+    clusters_wheel_armed: &mut bool,
+    clusters_hover_at: &mut Option<f64>,
     export_csv: &mut bool,
     export_json: &mut bool,
     open_session: &mut Option<DateScopeFilter>,
@@ -519,6 +523,8 @@ fn show_stats_view(
                         stats_map,
                         stats_map_sig,
                         stats_map_selected,
+                        clusters_wheel_armed,
+                        clusters_hover_at,
                     );
                 },
             );
@@ -801,6 +807,44 @@ fn gps_clusters_signature(clusters: &[GpsCluster]) -> u64 {
     h
 }
 
+fn update_embedded_scroll_guard(
+    ctx: &egui::Context,
+    rect: Rect,
+    armed: &mut bool,
+    hover_at: &mut Option<f64>,
+) -> bool {
+    const DWELL_SECS: f64 = 1.5;
+    let pointer_in = ctx
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|pos| rect.contains(pos));
+    let now = ctx.input(|i| i.time);
+    if !pointer_in {
+        *armed = false;
+        *hover_at = None;
+    } else if ctx.input(|i| i.pointer.primary_pressed()) {
+        *armed = true;
+    } else if !*armed {
+        let scrolling_now = ctx.input(|i| {
+            i.raw
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+        });
+        if scrolling_now {
+            *hover_at = Some(now);
+        } else {
+            let entered = *hover_at.get_or_insert(now);
+            if now - entered >= DWELL_SECS {
+                *armed = true;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+        }
+    }
+    *armed
+}
+
+#[allow(clippy::too_many_arguments)]
 fn gps_footprint_section(
     ui: &mut Ui,
     stats: &Stats,
@@ -809,6 +853,8 @@ fn gps_footprint_section(
     stats_map: &mut MapViewState,
     stats_map_sig: &mut u64,
     stats_map_selected: &mut Option<usize>,
+    clusters_wheel_armed: &mut bool,
+    clusters_hover_at: &mut Option<f64>,
 ) {
     if stats.gps_clusters.is_empty() {
         widgets::empty_hint(
@@ -877,11 +923,18 @@ fn gps_footprint_section(
 
         ui.add_space(gap);
 
-        // 右栏：可点击足迹聚点排行（点击即在左侧地图中飞跃定位）
+        // 右栏：可点击足迹聚点排行（点击即在左侧地图中飞跃定位；默认放行外层滚轮，点击或静止停留 1.5s 才解锁内部滚动）
         ui.allocate_ui_with_layout(
             Vec2::new(list_w, map_h),
             Layout::top_down(Align::Min),
             |ui| {
+                let list_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(list_w, map_h));
+                let list_scroll_armed = update_embedded_scroll_guard(
+                    ui.ctx(),
+                    list_rect,
+                    clusters_wheel_armed,
+                    clusters_hover_at,
+                );
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(i18n::tr("拍摄聚点", "Footprint Clusters"))
@@ -890,11 +943,21 @@ fn gps_footprint_section(
                             .color(p.text),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(i18n::tr("点击定位", "Click to locate"))
-                                .size(10.0)
-                                .color(p.coffee),
-                        );
+                        let (hint_text, hint_col) = if list_scroll_armed {
+                            (
+                                i18n::tr("点击定位 · 滚轮已启用", "Click · Scroll active"),
+                                p.ice,
+                            )
+                        } else {
+                            (
+                                i18n::tr(
+                                    "点击定位 · 停留 1.5s 滚动",
+                                    "Click · Hover 1.5s to scroll",
+                                ),
+                                p.coffee,
+                            )
+                        };
+                        ui.label(RichText::new(hint_text).size(10.0).color(hint_col));
                     });
                 });
                 ui.add_space(6.0);
@@ -902,6 +965,10 @@ fn gps_footprint_section(
                     .id_salt("stats-gps-clusters")
                     .max_height(map_h - 24.0)
                     .auto_shrink([false, false])
+                    .scroll_source(egui::scroll_area::ScrollSource {
+                        mouse_wheel: list_scroll_armed,
+                        ..Default::default()
+                    })
                     .show(ui, |ui| {
                         for (idx, cluster) in stats.gps_clusters.iter().enumerate() {
                             let selected = *stats_map_selected == Some(idx);
@@ -1069,4 +1136,157 @@ fn top_numeric_counts(map: &BTreeMap<u32, usize>, limit: usize) -> Vec<(u32, usi
     values.truncate(limit);
     values.sort_by_key(|(key, _)| *key);
     values
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clusters_scroll_guard_passes_wheel_to_parent_until_armed() {
+        let ctx = egui::Context::default();
+        let mut armed = false;
+        let mut hover_at: Option<f64> = None;
+        let mut inner_center = egui::Pos2::ZERO;
+
+        let run_frame = |mut raw: egui::RawInput,
+                         armed: &mut bool,
+                         hover_at: &mut Option<f64>,
+                         center: &mut egui::Pos2|
+         -> (f32, f32) {
+            raw.screen_rect = Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(800.0, 500.0),
+            ));
+            let mut outer_y = 0.0;
+            let mut inner_y = 0.0;
+            let mut out = ctx.run_ui(raw, |root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    let outer = ScrollArea::vertical()
+                        .id_salt("outer-stats-scroll-test")
+                        .show(ui, |ui| {
+                            let list_rect =
+                                Rect::from_min_size(ui.cursor().min, Vec2::new(260.0, 220.0));
+                            *center = list_rect.center();
+                            let scroll_armed =
+                                update_embedded_scroll_guard(ui.ctx(), list_rect, armed, hover_at);
+                            let inner = ScrollArea::vertical()
+                                .id_salt("inner-clusters-scroll-test")
+                                .max_height(220.0)
+                                .auto_shrink([false, false])
+                                .scroll_source(egui::scroll_area::ScrollSource {
+                                    mouse_wheel: scroll_armed,
+                                    ..Default::default()
+                                })
+                                .show(ui, |ui| {
+                                    ui.add_space(900.0);
+                                });
+                            inner_y = inner.state.clamped_offset().y;
+                            ui.add_space(1200.0);
+                        });
+                    outer_y = outer.state.clamped_offset().y;
+                });
+            });
+            out.textures_delta.clear();
+            (outer_y, inner_y)
+        };
+
+        // Frame 1: layout
+        run_frame(
+            egui::RawInput {
+                time: Some(0.0),
+                ..Default::default()
+            },
+            &mut armed,
+            &mut hover_at,
+            &mut inner_center,
+        );
+
+        // Frame 2: immediately scroll over cluster list -> passes through to outer
+        let mut r1 = egui::RawInput {
+            time: Some(0.1),
+            ..Default::default()
+        };
+        r1.events.push(egui::Event::PointerMoved(inner_center));
+        r1.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -80.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        let (outer_unarmed, inner_unarmed) =
+            run_frame(r1, &mut armed, &mut hover_at, &mut inner_center);
+        assert!(!armed, "刚滑入滚动时聚点栏不应劫持滚轮");
+        assert!(outer_unarmed > 0.0, "未解锁时外层统计页应正常滚动");
+        assert!(
+            inner_unarmed.abs() < 0.01,
+            "未解锁时内部聚点栏不应滚动，实际={inner_unarmed}"
+        );
+
+        // Frame 3 & 4: dwell 1.6s without scrolling -> arms inner scrolling
+        let mut r2a = egui::RawInput {
+            time: Some(0.25),
+            ..Default::default()
+        };
+        r2a.events.push(egui::Event::PointerMoved(inner_center));
+        run_frame(r2a, &mut armed, &mut hover_at, &mut inner_center);
+        let mut r2b = egui::RawInput {
+            time: Some(1.9),
+            ..Default::default()
+        };
+        r2b.events.push(egui::Event::PointerMoved(inner_center));
+        run_frame(r2b, &mut armed, &mut hover_at, &mut inner_center);
+        assert!(armed, "静止停留满 1.5s 后应解锁聚点栏内部滚动");
+
+        // Frame 5: scroll while armed -> inner scrolls
+        let mut r3 = egui::RawInput {
+            time: Some(2.0),
+            ..Default::default()
+        };
+        r3.events.push(egui::Event::PointerMoved(inner_center));
+        r3.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -80.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        let (_, inner_armed) = run_frame(r3, &mut armed, &mut hover_at, &mut inner_center);
+        assert!(
+            inner_armed > 0.0,
+            "解锁后滚轮应驱动聚点栏内部滚动，实际={inner_armed}"
+        );
+
+        // Frame 6: leave -> disarms
+        let mut r4 = egui::RawInput {
+            time: Some(2.1),
+            ..Default::default()
+        };
+        r4.events
+            .push(egui::Event::PointerMoved(egui::Pos2::new(700.0, 480.0)));
+        run_frame(r4, &mut armed, &mut hover_at, &mut inner_center);
+        assert!(!armed, "指针移出聚点栏后应自动释放滚轮");
+
+        // Frame 7: click inside -> arms immediately
+        let mut r5 = egui::RawInput {
+            time: Some(2.2),
+            ..Default::default()
+        };
+        r5.events.push(egui::Event::PointerMoved(inner_center));
+        r5.events.push(egui::Event::PointerButton {
+            pos: inner_center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        r5.events.push(egui::Event::PointerButton {
+            pos: inner_center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        run_frame(r5, &mut armed, &mut hover_at, &mut inner_center);
+        assert!(armed, "点击聚点栏任意位置后应立即解锁滚轮");
+    }
 }

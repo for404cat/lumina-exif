@@ -1145,10 +1145,8 @@ impl ExifStudioApp {
 
         ui.add_space(10.0);
 
-        // 主体：左右双栏真高清对比画布 + 自动高亮胜出指标
-        let filmstrip_h = 104.0;
-        let canvas_h = (ui.available_height() - filmstrip_h - 14.0).clamp(280.0, 620.0);
-        let img_h = (canvas_h - 104.0).clamp(180.0, 500.0);
+        // 主体：左右双栏真高清对比画布 + 自动高亮胜出指标（精确扣除底部胶片带与卡片内 chrome，非最大化窗口也不裁剪缩略图）
+        let img_h = compare_image_height(ui.available_height());
 
         let mut zoom = cmp.zoom;
         let mut pan = cmp.pan;
@@ -1417,6 +1415,12 @@ impl ExifStudioApp {
         }
         tab.duplicate_compare = Some(cmp);
     }
+}
+
+fn compare_image_height(available_height: f32) -> f32 {
+    const FILMSTRIP_RESERVE: f32 = 128.0;
+    const PANE_CHROME: f32 = 142.0;
+    (available_height - FILMSTRIP_RESERVE - PANE_CHROME).clamp(120.0, 520.0)
 }
 
 pub(super) fn next_candidate_index(
@@ -2436,5 +2440,22 @@ mod tests {
             classify_exact_duplicate_scope(&mixed),
             ExactDuplicateScope::Mixed
         );
+    }
+
+    #[test]
+    fn compare_image_height_leaves_room_for_filmstrip_on_compact_window() {
+        let avail_compact = 430.0;
+        let img_h = compare_image_height(avail_compact);
+        // 卡片上下 chrome(~142) + 间距(10) + 胶片带(~118) 必须完整落在可视高度内
+        let total = img_h + 142.0 + 10.0 + 118.0;
+        assert!(
+            total <= avail_compact + 0.5,
+            "紧凑窗口下对比画布+胶片带总高 ({total}) 不得超出可用高度 ({avail_compact})"
+        );
+        assert!(img_h >= 120.0);
+
+        let img_large = compare_image_height(900.0);
+        assert!(img_large <= 520.0);
+        assert!(img_large > img_h);
     }
 }
