@@ -467,6 +467,7 @@ impl ExifStudioApp {
                             );
                         },
                         |ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
                             ui.label(
                                 RichText::new(i18n::tr("实时画框预览", "Live Frame Preview"))
                                     .size(13.0)
@@ -474,7 +475,7 @@ impl ExifStudioApp {
                                     .color(p.text),
                             );
                             if self.studio.preview_busy {
-                                widgets::spinner(ui, 14.0);
+                                widgets::spinner(ui, 13.0);
                             }
                         },
                     );

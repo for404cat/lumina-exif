@@ -549,6 +549,40 @@ fn show_general_section(ui: &mut Ui, draft: &mut settings::Settings, p: &widgets
             .size(10.5)
             .color(p.coffee),
         );
+        ui.add_space(6.0);
+        ui.checkbox(
+            &mut draft.stats_bar_hover_preview,
+            RichText::new(i18n::tr(
+                "统计页年份 / 月份柱状图单击或悬停时浮出照片预览",
+                "Show floating photo preview on Stats year/month bars",
+            ))
+            .size(12.0),
+        );
+        ui.label(
+            RichText::new(i18n::tr(
+                "关闭后仍可双击年份或月份柱子直接新开对应时间范围的独立会话标签。",
+                "Double-clicking a year or month bar still opens a filtered session tab when disabled.",
+            ))
+            .size(10.5)
+            .color(p.coffee),
+        );
+        ui.add_space(6.0);
+        ui.checkbox(
+            &mut draft.duplicates_infinite_waterfall,
+            RichText::new(i18n::tr(
+                "查重双列瀑布流启用无限滚动（触底自动续载）",
+                "Enable infinite scroll in Duplicates two-column waterfall",
+            ))
+            .size(12.0),
+        );
+        ui.label(
+            RichText::new(i18n::tr(
+                "配合视口虚拟化裁剪，滚到底部自动加载后续分组；关闭时可手动点击「加载更多」或「加载剩余全部」。",
+                "Auto-loads more groups near the bottom using viewport virtualization.",
+            ))
+            .size(10.5)
+            .color(p.coffee),
+        );
     });
 }
 

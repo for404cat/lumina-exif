@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use eframe::egui::{
-    self, Align, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
+    self, Align, Align2, Color32, Frame, Id, Label, Layout, Margin, Order, Rect, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 use crate::i18n;
@@ -9,11 +12,12 @@ use crate::map_picker::{self, MapService, MapViewState};
 use crate::model::{MediaEntry, format_bytes, format_duration, trim_float};
 use crate::settings::ThemeMode;
 use crate::stats::{self, GpsCluster, Stats};
-use crate::widgets;
+use crate::thumbs::ImageJob;
+use crate::widgets::{self, BarInteraction};
 
-use super::helpers::{export_manifest_csv, export_manifest_json};
-use super::tab::FolderTab;
-use super::{ExifStudioApp, ToastKind};
+use super::helpers::{can_thumbnail, entry_key, export_manifest_csv, export_manifest_json};
+use super::tab::{DateScopeFilter, FolderTab, StatsBarKey};
+use super::{ExifStudioApp, MAX_THUMB_INFLIGHT, THUMB_LARGE_SIZE, THUMB_LARGE_VARIANT, ToastKind};
 
 impl ExifStudioApp {
     pub(super) fn central_stats(&mut self, ui: &mut Ui, tab: &mut FolderTab) {
@@ -23,6 +27,15 @@ impl ExifStudioApp {
         }
         let mut export_csv = false;
         let mut export_json = false;
+        let mut open_session: Option<DateScopeFilter> = None;
+        let mut hovered_bar: Option<(StatsBarKey, Rect)> = None;
+        let mut clicked_bar: Option<(StatsBarKey, Rect)> = None;
+        let mut bar_anchors: Vec<(StatsBarKey, Rect)> = Vec::new();
+        let hover_preview_enabled = self.settings.stats_bar_hover_preview;
+        if !hover_preview_enabled {
+            tab.stats_bar_hover = None;
+            tab.stats_bar_pinned = None;
+        }
         let theme = self.settings.theme;
         if let Some(stats) = tab.stats.as_ref() {
             show_stats_view(
@@ -31,13 +44,113 @@ impl ExifStudioApp {
                 tab.id,
                 tab.scanning,
                 theme,
+                hover_preview_enabled,
                 &mut self.map_service,
                 &mut tab.stats_map,
                 &mut tab.stats_map_sig,
                 &mut tab.stats_map_selected,
                 &mut export_csv,
                 &mut export_json,
+                &mut open_session,
+                &mut hovered_bar,
+                &mut clicked_bar,
+                &mut bar_anchors,
             );
+        }
+        if let Some(filter) = open_session {
+            self.request_date_session(tab.id, filter);
+        }
+        if hover_preview_enabled && let Some(stats) = tab.stats.as_ref() {
+            let now = ui.ctx().input(|i| i.time);
+            if let Some((key, _)) = clicked_bar {
+                tab.stats_bar_pinned = if tab.stats_bar_pinned == Some(key) {
+                    None
+                } else {
+                    Some(key)
+                };
+            } else if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape))
+                || (ui.ctx().input(|i| i.pointer.primary_clicked()) && hovered_bar.is_none())
+            {
+                tab.stats_bar_pinned = None;
+            }
+            if let Some((key, _)) = hovered_bar {
+                match tab.stats_bar_hover {
+                    Some((prev_key, _)) if prev_key == key => {}
+                    _ => {
+                        tab.stats_bar_hover = Some((key, now));
+                    }
+                }
+            } else {
+                tab.stats_bar_hover = None;
+            }
+
+            const BAR_HOVER_DELAY_SECS: f64 = 0.45;
+            let active_key: Option<StatsBarKey> = tab.stats_bar_pinned.or_else(|| {
+                let (key, entered) = tab.stats_bar_hover?;
+                if now - entered >= BAR_HOVER_DELAY_SECS {
+                    Some(key)
+                } else {
+                    ui.ctx().request_repaint_after(Duration::from_millis(80));
+                    None
+                }
+            });
+
+            if let Some(key) = active_key
+                && let Some((_, anchor_rect)) = bar_anchors.iter().find(|(k, _)| *k == key)
+            {
+                let (title, count, sample_path): (String, usize, Option<&PathBuf>) = match key {
+                    StatsBarKey::Year(year) => (
+                        DateScopeFilter::Year(year).label(),
+                        stats.years.get(&year).copied().unwrap_or(0),
+                        stats.year_samples.get(&year),
+                    ),
+                    StatsBarKey::Month(month) => {
+                        let idx = month.saturating_sub(1).min(11) as usize;
+                        (
+                            DateScopeFilter::Month(month).label(),
+                            stats.months[idx],
+                            stats.month_samples[idx].as_ref(),
+                        )
+                    }
+                };
+                if let Some(sample_path) = sample_path {
+                    let sample_entry = tab.entry_by_path(sample_path).cloned();
+                    let thumb_key = sample_entry
+                        .as_ref()
+                        .map(|e| entry_key(e, THUMB_LARGE_VARIANT));
+                    let texture = thumb_key.and_then(|k| self.thumb_textures.get(&k));
+                    if let (Some(e), Some(k)) = (sample_entry.as_ref(), thumb_key)
+                        && texture.is_none()
+                        && can_thumbnail(e)
+                        && self.thumb_pending.len() < MAX_THUMB_INFLIGHT
+                        && !self.thumb_pending.contains(&k)
+                        && !self.thumb_failed.contains(&k)
+                    {
+                        let orient = e.image.as_ref().map(|i| i.orientation).unwrap_or(1);
+                        self.thumb_pending.insert(k);
+                        self.thumbs.request(ImageJob {
+                            path: e.path.clone(),
+                            max_size: THUMB_LARGE_SIZE,
+                            orientation: orient,
+                            cache_key: k,
+                        });
+                    }
+                    let sample_name = sample_entry
+                        .as_ref()
+                        .map(|e| e.name.as_str())
+                        .or_else(|| sample_path.file_name().and_then(|n| n.to_str()))
+                        .unwrap_or("");
+                    show_stats_bar_preview_popup(
+                        ui.ctx(),
+                        tab.id,
+                        *anchor_rect,
+                        &title,
+                        count,
+                        sample_name,
+                        texture,
+                    );
+                }
+            }
         }
         if export_csv || export_json {
             let ext = if export_csv { "csv" } else { "json" };
@@ -79,12 +192,17 @@ fn show_stats_view(
     tab_id: u64,
     scanning: bool,
     theme: ThemeMode,
+    hover_preview_enabled: bool,
     map_service: &mut MapService,
     stats_map: &mut MapViewState,
     stats_map_sig: &mut u64,
     stats_map_selected: &mut Option<usize>,
     export_csv: &mut bool,
     export_json: &mut bool,
+    open_session: &mut Option<DateScopeFilter>,
+    hovered_bar: &mut Option<(StatsBarKey, Rect)>,
+    clicked_bar: &mut Option<(StatsBarKey, Rect)>,
+    bar_anchors: &mut Vec<(StatsBarKey, Rect)>,
 ) {
     let p = widgets::palette(ui);
     ScrollArea::vertical()
@@ -244,22 +362,83 @@ fn show_stats_view(
 
             ui.add_space(14.0);
 
-            // 中部核心时间分布（左：年份分布  右：月份柱图；单/双年份用清晰横向比例条，跨多年用柱状图）
+            // 中部核心时间分布（左：年份分布  右：月份柱图；支持双击开新会话、单击/悬停浮出代表图预览）
             ui.columns(2, |columns| {
                 stats_card(
                     &mut columns[0],
                     i18n::tr("拍摄年份分布", "Shots by Year"),
-                    i18n::tr("按 EXIF 拍摄时间", "By EXIF Date Taken"),
+                    if hover_preview_enabled {
+                        i18n::tr(
+                            "双击开新会话 · 单击/悬停预览",
+                            "Double-click to open · Click/hover preview",
+                        )
+                    } else {
+                        i18n::tr("按 EXIF 拍摄时间 · 双击开新会话", "By EXIF date · Double-click to open")
+                    },
                     |ui| {
-                        render_years_adaptive(ui, &stats.years, p.amber);
+                        let year_keys: Vec<i32> = if stats.years.len() <= 2 {
+                            stats.years.keys().rev().copied().collect()
+                        } else {
+                            stats.years.keys().copied().collect()
+                        };
+                        let inter = render_years_adaptive_interactive(
+                            ui,
+                            &stats.years,
+                            p.amber,
+                            !hover_preview_enabled,
+                        );
+                        for (idx, r) in inter.rects.iter().copied().enumerate() {
+                            if let Some(&y) = year_keys.get(idx) {
+                                bar_anchors.push((StatsBarKey::Year(y), r));
+                            }
+                        }
+                        if let Some(idx) = inter.double_clicked
+                            && let Some(&y) = year_keys.get(idx)
+                        {
+                            *open_session = Some(DateScopeFilter::Year(y));
+                        }
+                        if let Some((idx, r)) = inter.clicked
+                            && let Some(&y) = year_keys.get(idx)
+                        {
+                            *clicked_bar = Some((StatsBarKey::Year(y), r));
+                        }
+                        if let Some((idx, r)) = inter.hovered
+                            && let Some(&y) = year_keys.get(idx)
+                        {
+                            *hovered_bar = Some((StatsBarKey::Year(y), r));
+                        }
                     },
                 );
                 stats_card(
                     &mut columns[1],
                     i18n::tr("月度拍摄节奏", "Monthly Cadence"),
-                    i18n::tr("全年 1–12 月聚合", "Aggregated Jan–Dec"),
+                    if hover_preview_enabled {
+                        i18n::tr(
+                            "全年 1–12 月 · 双击开新会话",
+                            "Jan–Dec · Double-click to open",
+                        )
+                    } else {
+                        i18n::tr("全年 1–12 月聚合 · 双击开新会话", "Jan–Dec · Double-click to open")
+                    },
                     |ui| {
-                        widgets::months_chart(ui, &stats.months, p.ice);
+                        let inter = widgets::months_chart_interactive(
+                            ui,
+                            &stats.months,
+                            p.ice,
+                            !hover_preview_enabled,
+                        );
+                        for (idx, r) in inter.rects.iter().copied().enumerate() {
+                            bar_anchors.push((StatsBarKey::Month((idx + 1) as u32), r));
+                        }
+                        if let Some(idx) = inter.double_clicked {
+                            *open_session = Some(DateScopeFilter::Month((idx + 1) as u32));
+                        }
+                        if let Some((idx, r)) = inter.clicked {
+                            *clicked_bar = Some((StatsBarKey::Month((idx + 1) as u32), r));
+                        }
+                        if let Some((idx, r)) = inter.hovered {
+                            *hovered_bar = Some((StatsBarKey::Month((idx + 1) as u32), r));
+                        }
                     },
                 );
             });
@@ -442,28 +621,171 @@ fn exposure_section(ui: &mut Ui, stats: &Stats) {
 }
 
 fn render_years_adaptive(ui: &mut Ui, years: &BTreeMap<i32, usize>, color: egui::Color32) {
+    let _ = render_years_adaptive_interactive(ui, years, color, true);
+}
+
+fn render_years_adaptive_interactive(
+    ui: &mut Ui,
+    years: &BTreeMap<i32, usize>,
+    color: egui::Color32,
+    show_default_tooltip: bool,
+) -> BarInteraction {
+    let mut out = BarInteraction::default();
     if years.is_empty() {
         widgets::empty_hint(ui, i18n::tr("暂无拍摄年份数据", "No capture year data"));
-        return;
+        return out;
     }
-    // 只有 1–2 个年份时改用紧凑横向进度条，避免在画布中央竖起一根孤单的抽象柱子
+    // 只有 1–2 个年份时改用紧凑横向进度条，仍保留悬停/单击预览与双击开新会话
     if years.len() <= 2 {
-        let rows: Vec<(String, usize)> = years
-            .iter()
-            .rev()
-            .map(|(y, c)| {
-                let label = if i18n::is_en() {
-                    y.to_string()
-                } else {
-                    format!("{y} 年")
-                };
-                (label, *c)
-            })
-            .collect();
-        widgets::bar_rows(ui, &rows, color);
+        let p = widgets::palette(ui);
+        let max = years.values().copied().max().unwrap_or(1).max(1);
+        let total: usize = years.values().copied().sum::<usize>().max(1);
+        for (idx, (y, count)) in years.iter().rev().enumerate() {
+            let label = if i18n::is_en() {
+                y.to_string()
+            } else {
+                format!("{y} 年")
+            };
+            let pct = (*count as f64 * 100.0 / total as f64).round() as usize;
+            let row_w = ui.available_width();
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 26.0), Sense::click());
+            let hovered = resp.hovered();
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter().rect_filled(rect, 6, p.surface_hover);
+            }
+            ui.painter().text(
+                egui::pos2(rect.left() + 6.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                &label,
+                egui::FontId::proportional(11.5),
+                if hovered { p.text } else { p.muted },
+            );
+            let bar_left = rect.left() + 72.0;
+            let bar_right = (rect.right() - 88.0).max(bar_left + 40.0);
+            let bar_bg = Rect::from_min_max(
+                egui::pos2(bar_left, rect.center().y - 4.0),
+                egui::pos2(bar_right, rect.center().y + 4.0),
+            );
+            ui.painter().rect_filled(bar_bg, 4, p.surface_soft);
+            let fill_w = (bar_bg.width() * (*count as f32 / max as f32)).max(6.0);
+            ui.painter().rect_filled(
+                Rect::from_min_size(bar_bg.min, Vec2::new(fill_w, bar_bg.height())),
+                4,
+                color,
+            );
+            ui.painter().text(
+                egui::pos2(rect.right() - 6.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                format!("{count} · {pct}%"),
+                egui::FontId::monospace(10.5),
+                p.muted,
+            );
+            if resp.double_clicked() {
+                out.double_clicked = Some(idx);
+            } else if resp.clicked() {
+                out.clicked = Some((idx, rect));
+            }
+            out.rects.push(rect);
+            if hovered {
+                out.hovered = Some((idx, rect));
+                if show_default_tooltip {
+                    resp.on_hover_text(if i18n::is_en() {
+                        format!("{label}\n{count} photo(s) · Double-click to open session")
+                    } else {
+                        format!("{label}\n{count} 张照片 · 双击新开会话查看")
+                    });
+                }
+            }
+            ui.add_space(4.0);
+        }
+        out
     } else {
-        widgets::years_chart(ui, years, color);
+        widgets::years_chart_interactive(ui, years, color, show_default_tooltip)
     }
+}
+
+fn show_stats_bar_preview_popup(
+    ctx: &egui::Context,
+    tab_id: u64,
+    anchor_rect: Rect,
+    title: &str,
+    count: usize,
+    sample_name: &str,
+    texture: Option<&egui::TextureHandle>,
+) {
+    let p = widgets::palette_for(if ctx.theme() == egui::Theme::Dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    });
+    let card_w = 220.0;
+    let card_h = 182.0;
+    let screen = ctx.content_rect().shrink(12.0);
+    let x = (anchor_rect.center().x - card_w * 0.5)
+        .clamp(screen.left(), (screen.right() - card_w).max(screen.left()));
+    let y = if anchor_rect.top() - card_h - 12.0 >= screen.top() {
+        anchor_rect.top() - card_h - 12.0
+    } else {
+        (anchor_rect.bottom() + 10.0).min((screen.bottom() - card_h).max(screen.top()))
+    };
+    egui::Area::new(Id::unique(("stats-bar-preview", tab_id)))
+        .order(Order::Foreground)
+        .fixed_pos(egui::pos2(x, y))
+        .interactable(false)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(p.surface_solid)
+                .stroke(Stroke::new(1.0, p.border_strong))
+                .corner_radius(10)
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(card_w - 16.0);
+                    let img_size = Vec2::new(card_w - 16.0, 122.0);
+                    let (img_rect, _) = ui.allocate_exact_size(img_size, Sense::hover());
+                    ui.painter().rect_filled(img_rect, 7, p.media_well);
+                    if let Some(tex) = texture {
+                        let ts = tex.size_vec2();
+                        let scale = (img_rect.width() / ts.x.max(1.0))
+                            .min(img_rect.height() / ts.y.max(1.0));
+                        let fitted = Rect::from_center_size(img_rect.center(), ts * scale);
+                        ui.painter().with_clip_rect(img_rect).image(
+                            tex.id(),
+                            fitted,
+                            Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        ui.painter().text(
+                            img_rect.center(),
+                            Align2::CENTER_CENTER,
+                            i18n::tr("正在加载预览…", "Loading preview…"),
+                            egui::FontId::proportional(11.0),
+                            p.muted,
+                        );
+                    }
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{title} · {count}"))
+                                .size(11.5)
+                                .strong()
+                                .color(p.text),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(i18n::tr("双击开会话", "Dbl-click"))
+                                    .size(9.5)
+                                    .color(p.amber),
+                            );
+                        });
+                    });
+                    ui.add(
+                        Label::new(RichText::new(sample_name).size(10.0).color(p.coffee))
+                            .truncate(),
+                    );
+                });
+        });
 }
 
 fn gps_clusters_signature(clusters: &[GpsCluster]) -> u64 {

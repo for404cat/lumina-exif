@@ -170,6 +170,8 @@ pub struct MapViewState {
     pub search_busy: bool,
     pub search_error: Option<String>,
     pub last_synced_marker: Option<(f64, f64)>,
+    pub wheel_armed: bool,
+    pub hover_entered_at: Option<f64>,
 }
 
 impl Default for MapViewState {
@@ -187,6 +189,8 @@ impl Default for MapViewState {
             search_busy: false,
             search_error: None,
             last_synced_marker: None,
+            wheel_armed: false,
+            hover_entered_at: None,
         }
     }
 }
@@ -1267,8 +1271,42 @@ pub fn render_footprint_map(
     let mut zoom_delta_btn: f64 = 0.0;
     let mut fit_all_clicked = false;
 
-    // 1. 滚轮缩放（消费滚动防止外层统计 ScrollArea 穿透）
-    if response.hovered() {
+    // 1. 防硬控滚轮守卫：默认放行外层统计页滚动；点击地图或静止停留 1.5s 后才解锁滚轮缩放，移出自动释放
+    const FOOTPRINT_WHEEL_DWELL_SECS: f64 = 1.5;
+    let pointer_in_map = ui
+        .ctx()
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|pos| rect.contains(pos));
+    let now = ui.ctx().input(|i| i.time);
+    if !pointer_in_map {
+        state.wheel_armed = false;
+        state.hover_entered_at = None;
+    } else if response.clicked()
+        || response.dragged_by(PointerButton::Primary)
+        || ui.ctx().input(|i| i.pointer.primary_pressed())
+    {
+        state.wheel_armed = true;
+    } else if !state.wheel_armed {
+        let scrolling_now = ui.ctx().input(|i| {
+            i.raw
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+        });
+        if scrolling_now {
+            // 路过滚动时重置停留计时，防止滚过地图时突然锁死
+            state.hover_entered_at = Some(now);
+        } else {
+            let entered = *state.hover_entered_at.get_or_insert(now);
+            if now - entered >= FOOTPRINT_WHEEL_DWELL_SECS {
+                state.wheel_armed = true;
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(120));
+            }
+        }
+    }
+
+    if response.hovered() && state.wheel_armed {
         let scroll_y = ui.ctx().input_mut(|i| {
             let y = i.smooth_scroll_delta.y;
             if i.smooth_scroll_delta != Vec2::ZERO {
@@ -1625,15 +1663,29 @@ pub fn render_footprint_map(
             i18n::tr("离线底图模式：", "Offline mode: "),
             widgets::truncate(err, 28)
         )
+    } else if state.wheel_armed {
+        if i18n::is_en() {
+            format!(
+                "{} cluster(s)  ·  Z{:.0}  ·  Scroll zoom active (leave to release)",
+                clusters.len(),
+                state.zoom
+            )
+        } else {
+            format!(
+                "共 {} 处拍摄足迹  ·  Z{:.0}  ·  滚轮缩放已启用（移出释放）",
+                clusters.len(),
+                state.zoom
+            )
+        }
     } else if i18n::is_en() {
         format!(
-            "{} footprint cluster(s)  ·  Z{:.0}  ·  Drag / Scroll",
+            "{} cluster(s)  ·  Z{:.0}  ·  Click or hover 1.5s to zoom",
             clusters.len(),
             state.zoom
         )
     } else {
         format!(
-            "共 {} 处拍摄足迹  ·  Z{:.0}  ·  拖拽平移 / 滚轮缩放",
+            "共 {} 处拍摄足迹  ·  Z{:.0}  ·  点击或停留 1.5s 启用滚轮缩放",
             clusters.len(),
             state.zoom
         )
@@ -1668,7 +1720,14 @@ pub fn render_footprint_map(
     painter.rect_stroke(
         rect,
         CornerRadius::same(10),
-        Stroke::new(1.0, p.border_strong),
+        Stroke::new(
+            if state.wheel_armed { 1.2 } else { 1.0 },
+            if state.wheel_armed {
+                p.ice
+            } else {
+                p.border_strong
+            },
+        ),
         StrokeKind::Inside,
     );
 
@@ -1980,6 +2039,134 @@ mod tests {
             parent_offset_y.abs() < 0.01,
             "外层 ScrollArea 不应被滚动穿透，实际 offset_y={parent_offset_y}"
         );
+    }
+
+    #[test]
+    fn footprint_map_guards_scroll_until_clicked_or_hovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = MapService::new(dir.path().to_path_buf());
+        let mut state = MapViewState {
+            center_lat: 36.0663,
+            center_lon: 120.3777,
+            zoom: 10.0,
+            ..Default::default()
+        };
+        let clusters = vec![crate::stats::GpsCluster {
+            label: "36.07, 120.38".to_string(),
+            lat: 36.0663,
+            lon: 120.3777,
+            count: 5,
+        }];
+        let ctx = egui::Context::default();
+        let mut map_center = Pos2::ZERO;
+
+        let run_frame = |mut raw: egui::RawInput,
+                         svc: &mut MapService,
+                         st: &mut MapViewState,
+                         center: &mut Pos2|
+         -> f32 {
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0)));
+            let mut offset_y = 0.0;
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let sa = egui::ScrollArea::vertical()
+                        .id_salt("footprint-scroll-guard-test")
+                        .show(ui, |ui| {
+                            let start = ui.cursor().min;
+                            render_footprint_map(ui, svc, st, &clusters, None, 220.0);
+                            *center = Pos2::new(start.x + 120.0, start.y + 110.0);
+                            ui.add_space(1200.0);
+                        });
+                    offset_y = sa.state.clamped_offset().y;
+                });
+            });
+            out.textures_delta.clear();
+            offset_y
+        };
+
+        // Frame 1: layout
+        let r0 = egui::RawInput {
+            time: Some(0.0),
+            ..Default::default()
+        };
+        run_frame(r0, &mut service, &mut state, &mut map_center);
+
+        // Frame 2: immediately scroll over map -> should scroll parent, NOT zoom map
+        let mut r1 = egui::RawInput {
+            time: Some(0.1),
+            ..Default::default()
+        };
+        r1.events.push(egui::Event::PointerMoved(map_center));
+        r1.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -80.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        let offset_unarmed = run_frame(r1, &mut service, &mut state, &mut map_center);
+        assert!(!state.wheel_armed, "刚移入并滚动时不应立即锁住滚轮");
+        assert!(
+            (state.zoom - 10.0).abs() < 1e-4,
+            "未解锁时地图 zoom 不应改变，实际={}",
+            state.zoom
+        );
+        assert!(
+            offset_unarmed > 0.0,
+            "未解锁时滚轮应放行外层页面滚动，实际 offset_y={offset_unarmed}"
+        );
+
+        // Frame 3: settle pointer inside map with no scroll (start dwell timer)
+        let mut r2a = egui::RawInput {
+            time: Some(0.25),
+            ..Default::default()
+        };
+        r2a.events.push(egui::Event::PointerMoved(map_center));
+        run_frame(r2a, &mut service, &mut state, &mut map_center);
+
+        // Frame 4: keep hovering without scrolling for 1.65s -> arms zoom
+        let mut r2b = egui::RawInput {
+            time: Some(1.9),
+            ..Default::default()
+        };
+        r2b.events.push(egui::Event::PointerMoved(map_center));
+        run_frame(r2b, &mut service, &mut state, &mut map_center);
+        assert!(
+            state.wheel_armed,
+            "静止悬停超过 1.5s 后应解锁滚轮缩放 (hover_entered_at={:?}, map_center={map_center:?})",
+            state.hover_entered_at
+        );
+
+        // Frame 5: move pointer outside -> disarms zoom
+        let mut r3 = egui::RawInput {
+            time: Some(2.0),
+            ..Default::default()
+        };
+        r3.events
+            .push(egui::Event::PointerMoved(Pos2::new(10.0, 480.0)));
+        run_frame(r3, &mut service, &mut state, &mut map_center);
+        assert!(!state.wheel_armed, "指针移出地图后应自动释放滚轮");
+
+        // Frame 6: click inside map -> arms immediately
+        let mut r4 = egui::RawInput {
+            time: Some(2.1),
+            ..Default::default()
+        };
+        r4.events.push(egui::Event::PointerMoved(map_center));
+        r4.events.push(egui::Event::PointerButton {
+            pos: map_center,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        r4.events.push(egui::Event::PointerButton {
+            pos: map_center,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(r4, &mut service, &mut state, &mut map_center);
+        assert!(state.wheel_armed, "点击地图任意位置后应立即解锁滚轮");
     }
 
     #[test]

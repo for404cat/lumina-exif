@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use crate::model::{MediaEntry, MediaKind};
 
@@ -26,6 +27,8 @@ pub struct Stats {
     pub focal_bins: Vec<(String, usize)>,
     pub years: BTreeMap<i32, usize>,
     pub months: [usize; 12],
+    pub year_samples: BTreeMap<i32, PathBuf>,
+    pub month_samples: [Option<PathBuf>; 12],
     pub gps_count: usize,
     pub gps_points: Vec<(f64, f64)>,
     pub gps_clusters: Vec<GpsCluster>,
@@ -100,9 +103,17 @@ impl Stats {
                     }
                     if let Some(at) = info.taken_at {
                         use chrono::Datelike;
-                        *stats.years.entry(at.year()).or_insert(0) += 1;
+                        let year = at.year();
+                        *stats.years.entry(year).or_insert(0) += 1;
+                        stats
+                            .year_samples
+                            .entry(year)
+                            .or_insert_with(|| entry.path.clone());
                         let month = at.month0() as usize;
                         stats.months[month] += 1;
+                        if stats.month_samples[month].is_none() {
+                            stats.month_samples[month] = Some(entry.path.clone());
+                        }
                     }
                     if let Some(resolution) = resolution_label(info.width, info.height) {
                         *stats.image_resolutions.entry(resolution).or_insert(0) += 1;

@@ -9,7 +9,7 @@ use crate::settings::ThemeMode;
 use crate::widgets;
 
 use super::ExifStudioApp;
-use super::helpers::{HoverTipExt, folder_title};
+use super::helpers::HoverTipExt;
 use super::tab::{FolderTab, ViewTab};
 
 impl ExifStudioApp {
@@ -344,6 +344,7 @@ impl ExifStudioApp {
                         }
                     },
                     |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         if scanning {
                             widgets::spinner(ui, 12.0);
                         }
@@ -864,7 +865,7 @@ fn tab_chip(ui: &mut Ui, tab: &FolderTab, active: bool) -> (bool, bool) {
             egui::Pos2::new(close_rect.left() - 4.0, rect.bottom()),
         );
         let mut job = egui::text::LayoutJob::simple_singleline(
-            folder_title(&tab.folder),
+            tab.display_title(),
             FontId::proportional(12.0),
             if active { p.text } else { p.muted },
         );

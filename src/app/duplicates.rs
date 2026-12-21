@@ -1,15 +1,16 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Button, Color32, ComboBox, FontId, Id, Label, Layout, Order, ProgressBar,
-    Rect, RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
+    Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
 };
 
 use crate::catalog::RatingCatalog;
 use crate::i18n;
 use crate::model::{MediaEntry, format_bytes, format_friendly_datetime};
+use crate::platform;
 use crate::settings::{DuplicateSort, DuplicatesLayout};
 use crate::thumbs::ImageJob;
 use crate::vision::{DuplicateGroup, DuplicateItem, DuplicateKind, DuplicateSensitivity};
@@ -29,7 +30,81 @@ use super::{
 
 const GROUP_PREVIEW_LIMIT: usize = 12;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExactDuplicateScope {
+    SameFolder,
+    CrossFolder,
+    Mixed,
+}
+
+impl ExactDuplicateScope {
+    fn label(self) -> &'static str {
+        match self {
+            Self::SameFolder => i18n::tr("同文件夹内重复内容", "Same-folder duplicate"),
+            Self::CrossFolder => i18n::tr("异地复制重复内容", "Cross-folder copy"),
+            Self::Mixed => i18n::tr("同目录 + 异地重复", "Same & cross-folder"),
+        }
+    }
+}
+
+pub fn classify_exact_duplicate_scope(items: &[DuplicateItem]) -> ExactDuplicateScope {
+    let mut distinct_parents: HashSet<&Path> = HashSet::new();
+    for item in items {
+        let parent = item.path.parent().unwrap_or_else(|| Path::new(""));
+        distinct_parents.insert(parent);
+    }
+    if distinct_parents.len() <= 1 {
+        ExactDuplicateScope::SameFolder
+    } else if distinct_parents.len() == items.len() {
+        ExactDuplicateScope::CrossFolder
+    } else {
+        ExactDuplicateScope::Mixed
+    }
+}
+
+fn relative_parent_label(path: &Path, root: &Path) -> String {
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    if parent == root {
+        return i18n::tr("根目录", "Root").to_string();
+    }
+    if let Ok(rel) = parent.strip_prefix(root) {
+        let text = rel.to_string_lossy().replace('\\', "/");
+        if text.is_empty() {
+            return i18n::tr("根目录", "Root").to_string();
+        }
+        return text;
+    }
+    parent.to_string_lossy().into_owned()
+}
+
+fn exact_duplicate_folders_summary(items: &[DuplicateItem], root: &Path) -> String {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut ordered: Vec<String> = Vec::new();
+    for item in items {
+        let rel = relative_parent_label(&item.path, root);
+        if seen.insert(rel.clone()) {
+            ordered.push(rel);
+        }
+    }
+    if ordered.len() > 4 {
+        let extra = ordered.len() - 4;
+        ordered.truncate(4);
+        if i18n::is_en() {
+            ordered.push(format!("… and {extra} more folder(s)"));
+        } else {
+            ordered.push(format!("… 另有 {extra} 个目录"));
+        }
+    }
+    let header = if i18n::is_en() {
+        "Folders containing identical copies:\n"
+    } else {
+        "包含完全一致副本的目录：\n"
+    };
+    format!("{header}{}", ordered.join("\n"))
+}
+
 struct DuplicateRenderCtx<'a> {
+    root_folder: &'a Path,
     entries: &'a [MediaEntry],
     entry_index: &'a std::collections::HashMap<PathBuf, usize>,
     textures: &'a std::collections::HashMap<u64, egui::TextureHandle>,
@@ -45,6 +120,8 @@ struct DuplicateActions {
     star_toggle: Option<PathBuf>,
     focus_item: Option<(usize, usize)>,
     enter_compare: Option<(usize, usize)>,
+    reveal_in_browse: Option<PathBuf>,
+    reveal_in_os: Option<PathBuf>,
     quarantine_group: Option<(Vec<PathBuf>, u64, String)>,
     needed: Vec<(u64, PathBuf, u16, u32)>,
     visible_keys: HashSet<u64>,
@@ -68,6 +145,7 @@ impl ExifStudioApp {
         let mut run_auto_cull = false;
         let mut page_target: Option<usize> = None;
         let mut autoload = false;
+        let mut load_all = false;
         let mut quarantine_all = false;
         let mut actions = DuplicateActions::default();
 
@@ -111,6 +189,7 @@ impl ExifStudioApp {
             .unwrap_or_default();
         let entry_index = tab.entry_index.clone();
         let render_ctx = DuplicateRenderCtx {
+            root_folder: &tab.folder,
             entries: &tab.entries,
             entry_index: entry_index.as_ref(),
             textures: &self.thumb_textures,
@@ -152,6 +231,9 @@ impl ExifStudioApp {
             tab.duplicates_cursor_anchor = (page, start);
         }
 
+        let infinite_waterfall = self.settings.duplicates_infinite_waterfall;
+        let mut measured_heights: Vec<(usize, f32)> = Vec::new();
+        let mut new_width_sig: Option<u32> = None;
         let mut scroll_area = ScrollArea::vertical()
             .id_salt(("duplicates-scroll", tab.id))
             .auto_shrink([false, false]);
@@ -159,7 +241,7 @@ impl ExifStudioApp {
             scroll_area = scroll_area.vertical_scroll_offset(0.0);
         }
 
-        scroll_area.show(ui, |ui| {
+        let scroll_out = scroll_area.show(ui, |ui| {
             // 顶部极简标题与操作
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -493,6 +575,19 @@ impl ExifStudioApp {
             }
 
             if layout == DuplicatesLayout::Paged {
+                if total_pages > 1 {
+                    ui.add_space(10.0);
+                    show_pagination_bar(
+                        ui,
+                        tab.id,
+                        page,
+                        total_pages,
+                        visible_count,
+                        &mut tab.duplicates_page_input,
+                        &mut page_target,
+                        false,
+                    );
+                }
                 let end = (start + DUPLICATES_PAGE_SIZE).min(visible_count);
                 for display_index in start..end {
                     let Some(&group_idx) = tab.duplicate_order.get(display_index) else {
@@ -515,57 +610,29 @@ impl ExifStudioApp {
                 }
                 if total_pages > 1 {
                     ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if ui
-                            .add_enabled(
-                                page > 0,
-                                widgets::button_secondary_widget(ui, i18n::tr("上一页", "Prev")),
-                            )
-                            .clicked()
-                        {
-                            page_target = Some(page.saturating_sub(1));
-                        }
-                        ui.label(
-                            RichText::new(if i18n::is_en() {
-                                format!(
-                                    "Page {} / {} · {} groups",
-                                    page + 1,
-                                    total_pages,
-                                    visible_count
-                                )
-                            } else {
-                                format!(
-                                    "第 {} / {} 页 · 共 {} 组",
-                                    page + 1,
-                                    total_pages,
-                                    visible_count
-                                )
-                            })
-                            .size(11.5)
-                            .color(p.muted),
-                        );
-                        if ui
-                            .add_enabled(
-                                page + 1 < total_pages,
-                                widgets::button_secondary_widget(ui, i18n::tr("下一页", "Next")),
-                            )
-                            .clicked()
-                        {
-                            page_target = Some(page + 1);
-                        }
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(i18n::tr("PageUp / PageDown 翻页", "PageUp / PageDown"))
-                                .size(10.5)
-                                .color(p.coffee),
-                        );
-                    });
+                    show_pagination_bar(
+                        ui,
+                        tab.id,
+                        page,
+                        total_pages,
+                        visible_count,
+                        &mut tab.duplicates_page_input,
+                        &mut page_target,
+                        true,
+                    );
                 }
                 ui.add_space(22.0);
             } else {
                 let tile_width = 148.0;
                 let tile_height = 100.0;
+                let col_w = ((ui.available_width() - 12.0) * 0.5).max(200.0);
+                let width_sig = col_w.round() as u32;
+                let heights_ref = if tab.duplicates_waterfall_width_sig == width_sig {
+                    Some(&tab.duplicates_waterfall_heights)
+                } else {
+                    new_width_sig = Some(width_sig);
+                    None
+                };
                 let mut left: Vec<(&DuplicateGroup, usize, usize)> = Vec::new();
                 let mut right: Vec<(&DuplicateGroup, usize, usize)> = Vec::new();
                 for display_index in start..waterfall_end {
@@ -582,55 +649,164 @@ impl ExifStudioApp {
                     }
                 }
                 ui.add_space(12.0);
+                // 视口虚拟化裁剪：只渲染当前可视区 ±480px 内的分组卡片，一次性加载数千组也不卡帧
                 ui.columns(2, |columns| {
-                    for (group, group_idx, display_index) in left {
-                        duplicate_group_card(
-                            &mut columns[0],
-                            group,
-                            group_idx,
-                            display_index,
-                            tile_width,
-                            tile_height,
-                            &render_ctx,
-                            &mut actions,
-                        );
-                        columns[0].add_space(12.0);
-                    }
-                    for (group, group_idx, display_index) in right {
-                        duplicate_group_card(
-                            &mut columns[1],
-                            group,
-                            group_idx,
-                            display_index,
-                            tile_width,
-                            tile_height,
-                            &render_ctx,
-                            &mut actions,
-                        );
-                        columns[1].add_space(12.0);
+                    for (col_idx, items) in [left, right].into_iter().enumerate() {
+                        let col_ui = &mut columns[col_idx];
+                        let clip = col_ui.clip_rect();
+                        let vis_top = clip.top() - 480.0;
+                        let vis_bot = clip.bottom() + 480.0;
+                        for (group, group_idx, display_index) in items {
+                            let est_h = heights_ref
+                                .and_then(|m| m.get(&group_idx).copied())
+                                .unwrap_or_else(|| {
+                                    estimate_group_card_height(group, col_w, tile_width, tile_height)
+                                });
+                            let top_y = col_ui.cursor().top();
+                            if top_y + est_h < vis_top || top_y > vis_bot {
+                                col_ui.allocate_space(Vec2::new(col_w, est_h));
+                            } else {
+                                duplicate_group_card(
+                                    col_ui,
+                                    group,
+                                    group_idx,
+                                    display_index,
+                                    tile_width,
+                                    tile_height,
+                                    &render_ctx,
+                                    &mut actions,
+                                );
+                                let actual_h = (col_ui.cursor().top() - top_y).max(60.0);
+                                measured_heights.push((group_idx, actual_h));
+                            }
+                            col_ui.add_space(12.0);
+                        }
                     }
                 });
                 if more_waterfall {
                     ui.add_space(8.0);
+                    let remaining = visible_count - waterfall_end;
                     ui.vertical_centered(|ui| {
-                        if ui
-                            .add(
-                                Button::new(if i18n::is_en() {
-                                    format!("Load more ({} remaining)", visible_count - waterfall_end)
-                                } else {
-                                    format!("加载更多（剩余 {} 组）", visible_count - waterfall_end)
-                                })
-                                .fill(p.surface_soft),
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if ui
+                                .add(
+                                    Button::new(if i18n::is_en() {
+                                        format!("Load more ({remaining} remaining)")
+                                    } else {
+                                        format!("加载更多（剩余 {remaining} 组）")
+                                    })
+                                    .fill(p.surface_soft)
+                                    .stroke(Stroke::new(1.0, p.border))
+                                    .corner_radius(8),
+                                )
+                                .clicked()
+                            {
+                                autoload = true;
+                            }
+                            if widgets::btn_tinted(
+                                ui,
+                                i18n::tr("加载剩余全部", "Load All Remaining"),
+                                p.ice,
                             )
+                            .hover_tip(i18n::tr(
+                                "基于视口虚拟化裁剪，展开全部剩余组仍保持流畅",
+                                "Uses viewport virtualization so thousands of groups stay smooth",
+                            ))
                             .clicked()
-                        {
-                            autoload = true;
+                            {
+                                load_all = true;
+                            }
+                        });
+                        if infinite_waterfall {
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(i18n::tr(
+                                    "无限瀑布流已开启 · 滚至底部自动续载",
+                                    "Infinite scroll active · auto-loads near bottom",
+                                ))
+                                .size(10.0)
+                                .color(p.coffee),
+                            );
                         }
                     });
                 }
                 ui.add_space(22.0);
             }
         });
+
+        if let Some(sig) = new_width_sig {
+            tab.duplicates_waterfall_heights.clear();
+            tab.duplicates_waterfall_width_sig = sig;
+        }
+        for (group_idx, h) in measured_heights {
+            tab.duplicates_waterfall_heights.insert(group_idx, h);
+        }
+
+        // 无限瀑布流触底自动续载
+        if infinite_waterfall
+            && more_waterfall
+            && scroll_out.content_size.y > 0.0
+            && scroll_out.state.clamped_offset().y + scroll_out.inner_rect.height()
+                >= scroll_out.content_size.y - 360.0
+        {
+            autoload = true;
+            ui.ctx().request_repaint();
+        }
+
+        // 双列瀑布流右下角悬浮「回到顶部」按钮
+        if layout == DuplicatesLayout::Waterfall && scroll_out.state.clamped_offset().y >= 420.0 {
+            let btn_pos = scroll_out.inner_rect.right_bottom() - Vec2::new(56.0, 52.0);
+            egui::Area::new(Id::unique(("dup-back-to-top", tab.id)))
+                .order(Order::Foreground)
+                .fixed_pos(btn_pos)
+                .show(ui.ctx(), |ui| {
+                    let (btn_rect, resp) =
+                        ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
+                    let hovered = resp.hovered();
+                    if hovered {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    ui.painter().rect_filled(
+                        btn_rect,
+                        12,
+                        if hovered {
+                            p.surface_hover
+                        } else {
+                            p.acrylic_surface
+                        },
+                    );
+                    ui.painter().rect_stroke(
+                        btn_rect,
+                        12,
+                        Stroke::new(1.2, if hovered { p.ice } else { p.border_strong }),
+                        egui::StrokeKind::Inside,
+                    );
+                    let c = btn_rect.center();
+                    let arrow_col = if hovered { p.ice } else { p.text };
+                    let stroke = Stroke::new(2.0, arrow_col);
+                    ui.painter().line_segment(
+                        [egui::pos2(c.x, c.y + 7.5), egui::pos2(c.x, c.y - 6.5)],
+                        stroke,
+                    );
+                    ui.painter().line_segment(
+                        [egui::pos2(c.x - 5.5, c.y - 1.5), egui::pos2(c.x, c.y - 7.0)],
+                        stroke,
+                    );
+                    ui.painter().line_segment(
+                        [egui::pos2(c.x + 5.5, c.y - 1.5), egui::pos2(c.x, c.y - 7.0)],
+                        stroke,
+                    );
+                    if resp
+                        .on_hover_text(i18n::tr("回到顶部", "Back to top"))
+                        .clicked()
+                    {
+                        tab.duplicates_scroll_top = true;
+                        tab.duplicates_start = 0;
+                        ui.ctx().request_repaint();
+                    }
+                });
+        }
 
         if let Some((text, elapsed)) = &notice {
             let opacity =
@@ -725,7 +901,9 @@ impl ExifStudioApp {
                 Instant::now(),
             ));
         }
-        if autoload {
+        if load_all {
+            tab.duplicates_loaded = visible_count.saturating_sub(tab.duplicates_start).max(1);
+        } else if autoload {
             tab.duplicates_loaded = (tab.duplicates_loaded + DUPLICATES_WATERFALL_CHUNK)
                 .min(visible_count.saturating_sub(tab.duplicates_start).max(1));
         }
@@ -776,6 +954,16 @@ impl ExifStudioApp {
         }
         if let Some((group_idx, item_idx)) = actions.focus_item {
             tab.duplicate_focused = Some((group_idx, item_idx));
+        }
+        if let Some(path) = actions.reveal_in_os {
+            platform::reveal_in_file_manager(&path);
+        }
+        if let Some(path) = actions.reveal_in_browse {
+            tab.duplicate_compare = None;
+            tab.view = ViewTab::Browse;
+            tab.bump_transition();
+            self.load_selection(tab, &path, true);
+            return;
         }
         if let Some((group_idx, cand_idx)) = actions.enter_compare {
             let seq = tab.bump_transition();
@@ -887,6 +1075,14 @@ impl ExifStudioApp {
                     DuplicateKind::SimilarBurst => p.amber,
                 };
                 widgets::pill(ui, group.kind.label(), kind_color);
+                if group.kind == DuplicateKind::Exact {
+                    let scope = classify_exact_duplicate_scope(&group.items);
+                    let scope_col = match scope {
+                        ExactDuplicateScope::CrossFolder => p.teal,
+                        ExactDuplicateScope::SameFolder | ExactDuplicateScope::Mixed => p.amber,
+                    };
+                    widgets::pill(ui, scope.label(), scope_col);
+                }
                 widgets::pill(
                     ui,
                     &if i18n::is_en() {
@@ -1626,6 +1822,130 @@ fn filmstrip_thumb(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn show_pagination_bar(
+    ui: &mut Ui,
+    tab_id: u64,
+    page: usize,
+    total_pages: usize,
+    visible_count: usize,
+    page_input: &mut String,
+    page_target: &mut Option<usize>,
+    is_bottom: bool,
+) {
+    let p = widgets::palette(ui);
+    let mut jump_clicked = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+        if ui
+            .add_enabled(
+                page > 0,
+                widgets::button_secondary_widget(ui, i18n::tr("首页", "First")),
+            )
+            .clicked()
+        {
+            *page_target = Some(0);
+        }
+        if ui
+            .add_enabled(
+                page > 0,
+                widgets::button_secondary_widget(ui, i18n::tr("上一页", "Prev")),
+            )
+            .clicked()
+        {
+            *page_target = Some(page.saturating_sub(1));
+        }
+        ui.label(
+            RichText::new(if i18n::is_en() {
+                format!(
+                    "Page {} / {} · {} groups",
+                    page + 1,
+                    total_pages,
+                    visible_count
+                )
+            } else {
+                format!(
+                    "第 {} / {} 页 · 共 {} 组",
+                    page + 1,
+                    total_pages,
+                    visible_count
+                )
+            })
+            .size(11.5)
+            .color(p.muted),
+        );
+        if ui
+            .add_enabled(
+                page + 1 < total_pages,
+                widgets::button_secondary_widget(ui, i18n::tr("下一页", "Next")),
+            )
+            .clicked()
+        {
+            *page_target = Some(page + 1);
+        }
+        if ui
+            .add_enabled(
+                page + 1 < total_pages,
+                widgets::button_secondary_widget(ui, i18n::tr("尾页", "Last")),
+            )
+            .clicked()
+        {
+            *page_target = Some(total_pages.saturating_sub(1));
+        }
+        ui.add_space(6.0);
+        let edit_resp = ui.add(
+            TextEdit::singleline(page_input)
+                .id(Id::unique(("dup-page-jump", tab_id, is_bottom)))
+                .desired_width(54.0)
+                .hint_text(i18n::tr("页码", "Page")),
+        );
+        if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            jump_clicked = true;
+        }
+        if widgets::btn_secondary(ui, i18n::tr("跳转", "Go")).clicked() {
+            jump_clicked = true;
+        }
+        if is_bottom {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(i18n::tr("PageUp / PageDown 翻页", "PageUp / PageDown"))
+                    .size(10.5)
+                    .color(p.coffee),
+            );
+        }
+    });
+    if jump_clicked {
+        let trimmed = page_input.trim();
+        if let Ok(num) = trimmed.parse::<usize>() {
+            let clamped = num.clamp(1, total_pages.max(1));
+            *page_target = Some(clamped - 1);
+            page_input.clear();
+        }
+    }
+}
+
+fn estimate_group_card_height(group: &DuplicateGroup, col_w: f32, tile_w: f32, tile_h: f32) -> f32 {
+    let inner_w = (col_w - 22.0).max(tile_w);
+    let per_row = ((inner_w + GRID_SPACING) / (tile_w + GRID_SPACING))
+        .floor()
+        .max(1.0) as usize;
+    let shown = group.items.len().min(GROUP_PREVIEW_LIMIT);
+    let rows = shown.div_ceil(per_row).max(1);
+    let row_h = tile_h + 42.0;
+    let tiles_h = rows as f32 * row_h + rows.saturating_sub(1) as f32 * GRID_SPACING;
+    let reason_h = if group.preferred_reason.is_empty() {
+        0.0
+    } else {
+        18.0
+    };
+    let extra_h = if group.items.len() > GROUP_PREVIEW_LIMIT {
+        20.0
+    } else {
+        0.0
+    };
+    22.0 + 30.0 + reason_h + 8.0 + tiles_h + extra_h
+}
+
+#[allow(clippy::too_many_arguments)]
 fn duplicate_group_card(
     ui: &mut Ui,
     group: &DuplicateGroup,
@@ -1662,6 +1982,18 @@ fn duplicate_group_card(
                 .color(p.text),
             );
             widgets::pill(ui, group.kind.label(), kind_color);
+            if group.kind == DuplicateKind::Exact {
+                let scope = classify_exact_duplicate_scope(&group.items);
+                let scope_col = match scope {
+                    ExactDuplicateScope::CrossFolder => p.teal,
+                    ExactDuplicateScope::SameFolder | ExactDuplicateScope::Mixed => p.amber,
+                };
+                let tip = exact_duplicate_folders_summary(&group.items, ctx.root_folder);
+                let pill_resp = ui.horizontal(|ui| {
+                    widgets::pill(ui, scope.label(), scope_col);
+                });
+                pill_resp.response.on_hover_text(tip);
+            }
             widgets::pill(
                 ui,
                 &if i18n::is_en() {
@@ -1751,6 +2083,7 @@ fn duplicate_group_card(
                     ui,
                     entry,
                     item,
+                    ctx.root_folder,
                     texture,
                     is_best,
                     is_focused,
@@ -1758,6 +2091,31 @@ fn duplicate_group_card(
                     tile_width,
                     tile_height,
                 );
+                let cmp_cand = if rank == 0 { 1 } else { rank };
+                response.context_menu(|ui| {
+                    if ui
+                        .button(i18n::tr("浏览定位", "Reveal in Browse Grid"))
+                        .clicked()
+                    {
+                        actions.reveal_in_browse = Some(entry.path.clone());
+                        ui.close();
+                    }
+                    if ui
+                        .button(i18n::tr("打开文件所在位置", "Open File Location"))
+                        .clicked()
+                    {
+                        actions.reveal_in_os = Some(entry.path.clone());
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .button(i18n::tr("进入高清对比", "Open HD Compare"))
+                        .clicked()
+                    {
+                        actions.enter_compare = Some((group_idx, cmp_cand));
+                        ui.close();
+                    }
+                });
                 if star_clicked {
                     actions.star_toggle = Some(entry.path.clone());
                 } else if response.double_clicked() {
@@ -1816,6 +2174,7 @@ fn duplicate_item_tile(
     ui: &mut Ui,
     entry: &MediaEntry,
     item: &DuplicateItem,
+    root_folder: &Path,
     texture: Option<&egui::TextureHandle>,
     is_best: bool,
     is_focused: bool,
@@ -1938,11 +2297,22 @@ fn duplicate_item_tile(
             egui::pos2(rect.left() + 6.0, image_rect.bottom() + 2.0),
             egui::pos2(rect.right() - 6.0, image_rect.bottom() + 20.0),
         );
-        ui.painter().with_clip_rect(name_clip).text(
-            egui::pos2(name_clip.left(), name_clip.center().y),
-            Align2::LEFT_CENTER,
-            &entry.name,
+        let mut name_job = egui::text::LayoutJob::simple_singleline(
+            entry.name.clone(),
             FontId::proportional(11.0),
+            p.text,
+        );
+        name_job.wrap.max_width = name_clip.width().max(12.0);
+        name_job.wrap.max_rows = 1;
+        name_job.wrap.break_anywhere = false;
+        name_job.wrap.overflow_character = Some('…');
+        let name_galley = ui.ctx().fonts_mut(|f| f.layout_job(name_job));
+        ui.painter().with_clip_rect(name_clip).galley(
+            egui::pos2(
+                name_clip.left(),
+                name_clip.center().y - name_galley.size().y * 0.5,
+            ),
+            name_galley,
             p.text,
         );
 
@@ -1950,28 +2320,41 @@ fn duplicate_item_tile(
             egui::pos2(rect.left() + 6.0, image_rect.bottom() + 20.0),
             egui::pos2(rect.right() - 6.0, rect.bottom() - 2.0),
         );
+        let size_compact = if width < 160.0 {
+            format_bytes(item.file_size).replace(' ', "")
+        } else {
+            format_bytes(item.file_size)
+        };
+        let sep = if width < 160.0 { "·" } else { " · " };
         let metrics = if i18n::is_en() {
             format!(
-                "{}×{} · {} · S{}%",
+                "{}×{}{sep}{size_compact}{sep}S{}%",
                 item.width,
                 item.height,
-                format_bytes(item.file_size),
                 item.sharpness_percent()
             )
         } else {
             format!(
-                "{}×{} · {} · 锐{}%",
+                "{}×{}{sep}{size_compact}{sep}锐{}%",
                 item.width,
                 item.height,
-                format_bytes(item.file_size),
                 item.sharpness_percent()
             )
         };
-        ui.painter().with_clip_rect(metrics_clip).text(
-            egui::pos2(metrics_clip.left(), metrics_clip.center().y),
-            Align2::LEFT_CENTER,
-            metrics,
-            FontId::monospace(9.5),
+        let metrics_font = FontId::monospace(if width < 160.0 { 8.4 } else { 9.2 });
+        let mut metrics_job =
+            egui::text::LayoutJob::simple_singleline(metrics, metrics_font, p.coffee);
+        metrics_job.wrap.max_width = metrics_clip.width().max(12.0);
+        metrics_job.wrap.max_rows = 1;
+        metrics_job.wrap.break_anywhere = false;
+        metrics_job.wrap.overflow_character = Some('…');
+        let metrics_galley = ui.ctx().fonts_mut(|f| f.layout_job(metrics_job));
+        ui.painter().with_clip_rect(metrics_clip).galley(
+            egui::pos2(
+                metrics_clip.left(),
+                metrics_clip.center().y - metrics_galley.size().y * 0.5,
+            ),
+            metrics_galley,
             p.coffee,
         );
 
@@ -1986,9 +2369,10 @@ fn duplicate_item_tile(
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    let rel_dir = relative_parent_label(&entry.path, root_folder);
     let response = response.hover_tip(if i18n::is_en() {
         format!(
-            "{}\n{}×{} · {} · Sharp {}% · Score {:.0}\nClick to focus · Double-click for HD Compare",
+            "{}\nFolder: {rel_dir}\n{}×{} · {} · Sharp {}% · Score {:.0}\nClick: Focus · Double-click: HD Compare · Right-click: Reveal / Open",
             entry.name,
             item.width,
             item.height,
@@ -1998,7 +2382,7 @@ fn duplicate_item_tile(
         )
     } else {
         format!(
-            "{}\n{}×{} · {} · 锐度 {}% · 综合 {:.0} 分\n单击预选 · 双击进入高清对比台",
+            "{}\n所在目录：{rel_dir}\n{}×{} · {} · 锐度 {}% · 综合 {:.0} 分\n单击预选 · 双击高清对比 · 右键浏览定位 / 打开位置",
             entry.name,
             item.width,
             item.height,
@@ -2008,4 +2392,49 @@ fn duplicate_item_tile(
         )
     });
     (response, star_clicked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_item(path: &str) -> DuplicateItem {
+        DuplicateItem {
+            path: PathBuf::from(path),
+            width: 1000,
+            height: 1000,
+            file_size: 100,
+            sharpness: 0.5,
+            exposure: 0.5,
+            contrast: 0.5,
+            preference_score: 0.5,
+            similarity: 100,
+            exact_match: true,
+        }
+    }
+
+    #[test]
+    fn classifies_exact_duplicate_folder_scopes() {
+        let same = vec![mk_item("D:/root/a/1.jpg"), mk_item("D:/root/a/2.jpg")];
+        assert_eq!(
+            classify_exact_duplicate_scope(&same),
+            ExactDuplicateScope::SameFolder
+        );
+
+        let cross = vec![mk_item("D:/root/a/1.jpg"), mk_item("D:/root/b/1.jpg")];
+        assert_eq!(
+            classify_exact_duplicate_scope(&cross),
+            ExactDuplicateScope::CrossFolder
+        );
+
+        let mixed = vec![
+            mk_item("D:/root/a/1.jpg"),
+            mk_item("D:/root/a/2.jpg"),
+            mk_item("D:/root/b/1.jpg"),
+        ];
+        assert_eq!(
+            classify_exact_duplicate_scope(&mixed),
+            ExactDuplicateScope::Mixed
+        );
+    }
 }

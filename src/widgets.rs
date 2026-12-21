@@ -687,6 +687,14 @@ fn bar_row(
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct BarInteraction {
+    pub hovered: Option<(usize, Rect)>,
+    pub clicked: Option<(usize, Rect)>,
+    pub double_clicked: Option<usize>,
+    pub rects: Vec<Rect>,
+}
+
 /// 克制精致的柱状图：严格限制最大柱宽（<= 38px）并居中排布，彻底告别大黄砖！
 pub fn vertical_bars(
     ui: &mut Ui,
@@ -694,10 +702,12 @@ pub fn vertical_bars(
     values: &[usize],
     color: Color32,
     height: f32,
-) {
+    show_default_tooltip: bool,
+) -> BarInteraction {
+    let mut out = BarInteraction::default();
     if labels.is_empty() || values.is_empty() {
         empty_hint(ui, i18n::tr("暂无时间数据", "No timeline data"));
-        return;
+        return out;
     }
     let p = palette(ui);
     let width = ui.available_width();
@@ -733,9 +743,12 @@ pub fn vertical_bars(
         let resp = ui.interact(
             hit_rect,
             ui.make_persistent_id(("vbar", index, label)),
-            Sense::hover(),
+            Sense::click(),
         );
         let hovered = resp.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
 
         let track_rect = Rect::from_min_max(
             Pos2::new(bar_left, chart.top()),
@@ -751,6 +764,7 @@ pub fn vertical_bars(
             },
         );
 
+        let mut anchor_rect = track_rect;
         if value > 0 {
             let frac = value as f32 / max as f32;
             let bar_h = (chart.height() * frac).max(5.0);
@@ -758,6 +772,7 @@ pub fn vertical_bars(
                 Pos2::new(bar_left, chart.bottom() - bar_h),
                 Pos2::new(bar_left + bar_width, chart.bottom()),
             );
+            anchor_rect = bar_rect;
             let bar_fill = if hovered {
                 color
             } else {
@@ -786,24 +801,48 @@ pub fn vertical_bars(
             );
         }
 
+        if resp.double_clicked() {
+            out.double_clicked = Some(index);
+        } else if resp.clicked() {
+            out.clicked = Some((index, anchor_rect));
+        }
+        out.rects.push(anchor_rect);
         if hovered {
-            let pct = value as f64 * 100.0 / sum as f64;
-            resp.on_hover_text(if i18n::is_en() {
-                format!("{label}\n{value} files ({pct:.1}%)")
-            } else {
-                format!("{label}\n{value} 个文件（{pct:.1}%）")
-            });
+            out.hovered = Some((index, anchor_rect));
+            if show_default_tooltip {
+                let pct = value as f64 * 100.0 / sum as f64;
+                resp.on_hover_text(if i18n::is_en() {
+                    format!("{label}\n{value} files ({pct:.1}%)")
+                } else {
+                    format!("{label}\n{value} 个文件（{pct:.1}%）")
+                });
+            }
         }
     }
+    out
 }
 
 pub fn years_chart(ui: &mut Ui, years: &BTreeMap<i32, usize>, color: Color32) {
-    let labels: Vec<String> = years.keys().map(|y| y.to_string()).collect();
-    let values: Vec<usize> = years.values().copied().collect();
-    vertical_bars(ui, &labels, &values, color, 134.0);
+    let _ = years_chart_interactive(ui, years, color, true);
 }
 
-pub fn months_chart(ui: &mut Ui, months: &[usize; 12], color: Color32) {
+pub fn years_chart_interactive(
+    ui: &mut Ui,
+    years: &BTreeMap<i32, usize>,
+    color: Color32,
+    show_default_tooltip: bool,
+) -> BarInteraction {
+    let labels: Vec<String> = years.keys().map(|y| y.to_string()).collect();
+    let values: Vec<usize> = years.values().copied().collect();
+    vertical_bars(ui, &labels, &values, color, 134.0, show_default_tooltip)
+}
+
+pub fn months_chart_interactive(
+    ui: &mut Ui,
+    months: &[usize; 12],
+    color: Color32,
+    show_default_tooltip: bool,
+) -> BarInteraction {
     const MONTHS_EN: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
@@ -812,7 +851,7 @@ pub fn months_chart(ui: &mut Ui, months: &[usize; 12], color: Color32) {
     } else {
         (1..=12).map(|m| format!("{m}月")).collect()
     };
-    vertical_bars(ui, &labels, months, color, 126.0);
+    vertical_bars(ui, &labels, months, color, 126.0, show_default_tooltip)
 }
 
 pub fn divider(ui: &mut Ui) {
@@ -840,6 +879,9 @@ pub fn split_row(
                 Vec2::new(left_w, height),
                 Layout::left_to_right(Align::Center),
                 |ui| {
+                    if ui.spacing().item_spacing.x < 1.0 {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                    }
                     ui.set_max_width(left_w);
                     let clip = ui.max_rect().intersect(ui.clip_rect());
                     ui.set_clip_rect(clip);
@@ -858,9 +900,10 @@ pub fn spinner(ui: &mut Ui, size: f32) -> Response {
     if ui.is_rect_visible(rect) {
         let p = palette(ui);
         let painter = ui.painter();
-        let center = rect.center();
+        let optical_shift = (side * 0.05).min(0.8);
+        let center = Pos2::new(rect.center().x, rect.center().y - optical_shift);
         let stroke_w = (side * 0.135).clamp(1.3, 2.2);
-        let radius = (side * 0.5 - stroke_w * 0.65).max(2.5);
+        let radius = (side * 0.5 - stroke_w * 0.65 - optical_shift).max(2.5);
         let track = color_soft(p.ice, if p.dark { 46 } else { 38 });
         painter.circle_stroke(center, radius, Stroke::new(stroke_w, track));
 

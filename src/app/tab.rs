@@ -16,6 +16,57 @@ pub const SCAN_CHIP_INTERVAL: Duration = Duration::from_millis(900);
 pub const FAVORITE_REFRESH_INTERVAL: Duration = Duration::from_millis(900);
 pub const DUPLICATES_WATERFALL_CHUNK: usize = 24;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateScopeFilter {
+    Year(i32),
+    Month(u32),
+}
+
+impl DateScopeFilter {
+    pub fn label(self) -> String {
+        const MONTHS_EN: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        match self {
+            Self::Year(year) => {
+                if crate::i18n::is_en() {
+                    year.to_string()
+                } else {
+                    format!("{year} 年")
+                }
+            }
+            Self::Month(month) => {
+                let idx = month.saturating_sub(1).min(11) as usize;
+                if crate::i18n::is_en() {
+                    MONTHS_EN[idx].to_string()
+                } else {
+                    format!("{month}月")
+                }
+            }
+        }
+    }
+
+    pub fn matches(self, entry: &MediaEntry) -> bool {
+        if entry.kind != crate::model::MediaKind::Image {
+            return false;
+        }
+        let Some(at) = entry.image.as_ref().and_then(|i| i.taken_at) else {
+            return false;
+        };
+        use chrono::Datelike;
+        match self {
+            Self::Year(year) => at.year() == year,
+            Self::Month(month) => at.month() == month,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatsBarKey {
+    Year(i32),
+    Month(u32),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ViewTab {
     Browse,
@@ -423,6 +474,12 @@ pub struct FolderTab {
     pub duplicate_compare: Option<DuplicateCompare>,
     pub vision_start_at: f64,
     pub vision_cache_loaded: bool,
+    pub date_filter: Option<DateScopeFilter>,
+    pub stats_bar_hover: Option<(StatsBarKey, f64)>,
+    pub stats_bar_pinned: Option<StatsBarKey>,
+    pub duplicates_page_input: String,
+    pub duplicates_waterfall_heights: HashMap<usize, f32>,
+    pub duplicates_waterfall_width_sig: u32,
 }
 
 impl FolderTab {
@@ -506,6 +563,21 @@ impl FolderTab {
             duplicate_compare: None,
             vision_start_at: 0.0,
             vision_cache_loaded: false,
+            date_filter: None,
+            stats_bar_hover: None,
+            stats_bar_pinned: None,
+            duplicates_page_input: String::new(),
+            duplicates_waterfall_heights: HashMap::new(),
+            duplicates_waterfall_width_sig: 0,
+        }
+    }
+
+    pub fn display_title(&self) -> String {
+        let base = super::helpers::folder_title(&self.folder);
+        if let Some(filter) = self.date_filter {
+            format!("{base} · {}", filter.label())
+        } else {
+            base
         }
     }
 
@@ -768,6 +840,8 @@ impl FolderTab {
         self.duplicates_scroll_top = true;
         self.duplicates_time_cursor = 0.5;
         self.duplicates_cursor_anchor = (usize::MAX, usize::MAX);
+        self.duplicates_waterfall_heights.clear();
+        self.duplicates_page_input.clear();
     }
 }
 
@@ -886,5 +960,63 @@ mod tests {
         assert_ne!(s3.revision, rev1);
         assert_eq!(s3.total_count, 2);
         assert_eq!(s3.total_bytes, 3000);
+    }
+
+    #[test]
+    fn date_scope_filter_matches_year_and_month_images() {
+        use chrono::NaiveDate;
+        let dt_2024_jun = NaiveDate::from_ymd_opt(2024, 6, 15)
+            .unwrap()
+            .and_hms_opt(10, 30, 0)
+            .unwrap();
+        let dt_2025_jan = NaiveDate::from_ymd_opt(2025, 1, 2)
+            .unwrap()
+            .and_hms_opt(8, 0, 0)
+            .unwrap();
+        let img_2024 = MediaEntry {
+            path: PathBuf::from("D:/p/a.jpg"),
+            name: "a.jpg".to_string(),
+            ext: "jpg".to_string(),
+            kind: crate::model::MediaKind::Image,
+            size: 100,
+            modified: None,
+            image: Some(crate::model::ImageInfo {
+                taken_at: Some(dt_2024_jun),
+                ..Default::default()
+            }),
+            video: None,
+            read_error: None,
+        };
+        let img_2025 = MediaEntry {
+            path: PathBuf::from("D:/p/b.jpg"),
+            name: "b.jpg".to_string(),
+            ext: "jpg".to_string(),
+            kind: crate::model::MediaKind::Image,
+            size: 100,
+            modified: None,
+            image: Some(crate::model::ImageInfo {
+                taken_at: Some(dt_2025_jan),
+                ..Default::default()
+            }),
+            video: None,
+            read_error: None,
+        };
+        let vid_2024 = MediaEntry {
+            path: PathBuf::from("D:/p/c.mp4"),
+            name: "c.mp4".to_string(),
+            ext: "mp4".to_string(),
+            kind: crate::model::MediaKind::Video,
+            size: 500,
+            modified: None,
+            image: None,
+            video: None,
+            read_error: None,
+        };
+        assert!(DateScopeFilter::Year(2024).matches(&img_2024));
+        assert!(!DateScopeFilter::Year(2024).matches(&img_2025));
+        assert!(!DateScopeFilter::Year(2024).matches(&vid_2024));
+        assert!(DateScopeFilter::Month(6).matches(&img_2024));
+        assert!(!DateScopeFilter::Month(6).matches(&img_2025));
+        assert!(DateScopeFilter::Month(1).matches(&img_2025));
     }
 }

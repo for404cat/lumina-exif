@@ -140,6 +140,8 @@ pub struct Settings {
     pub api_port: u16,
     pub api_token: String,
     pub last_seen_guide_version: String,
+    pub stats_bar_hover_preview: bool,
+    pub duplicates_infinite_waterfall: bool,
 }
 
 impl Default for Settings {
@@ -172,6 +174,8 @@ impl Default for Settings {
             api_port: DEFAULT_API_PORT,
             api_token: String::new(),
             last_seen_guide_version: String::new(),
+            stats_bar_hover_preview: true,
+            duplicates_infinite_waterfall: false,
         }
     }
 }
@@ -336,5 +340,7 @@ mod tests {
         assert_eq!(settings.scan_threads, 0);
         assert_eq!(settings.batch_write_threads, 0);
         assert_eq!(settings.compare_max_px, DEFAULT_COMPARE_MAX_PX);
+        assert!(settings.stats_bar_hover_preview);
+        assert!(!settings.duplicates_infinite_waterfall);
     }
 }

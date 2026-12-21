@@ -15,8 +15,8 @@ use crate::thumbs::ImageJob;
 use crate::widgets;
 
 use super::helpers::{
-    HoverTipExt, browse_time_axis, can_thumbnail, entry_key, folder_groups, folder_title,
-    friendly_media_error, show_folder_group_chips,
+    HoverTipExt, browse_time_axis, can_thumbnail, entry_key, folder_groups, friendly_media_error,
+    show_folder_group_chips,
 };
 use super::tab::{
     FAVORITE_REFRESH_INTERVAL, FolderTab, KindFilter, LightboxState, SCAN_CHIP_INTERVAL,
@@ -102,6 +102,8 @@ impl ExifStudioApp {
                 );
 
                 // Row 1: 目录标题 + 快捷开关（使用 split_row 根治长目录名撞按钮）
+                let display_name = tab.display_title();
+                let full_path = tab.folder.display().to_string();
                 widgets::split_row(
                     ui,
                     24.0,
@@ -144,15 +146,31 @@ impl ExifStudioApp {
                         }
                     },
                     |ui| {
-                        let name = folder_title(&tab.folder);
-                        let full_path = tab.folder.display().to_string();
                         ui.add(
-                            Label::new(RichText::new(&name).size(14.5).strong().color(p.text))
-                                .truncate(),
+                            Label::new(
+                                RichText::new(&display_name)
+                                    .size(14.5)
+                                    .strong()
+                                    .color(p.text),
+                            )
+                            .truncate(),
                         )
                         .hover_tip(full_path);
                     },
                 );
+
+                if let Some(filter) = tab.date_filter {
+                    ui.add_space(4.0);
+                    widgets::pill(
+                        ui,
+                        &if i18n::is_en() {
+                            format!("Session scope: {}", filter.label())
+                        } else {
+                            format!("独立会话 · 仅显示 {}", filter.label())
+                        },
+                        p.amber,
+                    );
+                }
 
                 ui.add_space(6.0);
 

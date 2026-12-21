@@ -225,6 +225,7 @@ pub struct ExifStudioApp {
     pub(super) pending_open_video: Option<PathBuf>,
     pub(super) pending_quarantine: Option<QuarantineRequest>,
     pub(super) pending_delete: Option<DeleteRequest>,
+    pending_date_session: Option<(u64, tab::DateScopeFilter)>,
     pub(super) map_service: MapService,
     pub(super) map_modal: Option<MapPickerModal>,
     map_modal_seq: u64,
@@ -324,6 +325,7 @@ impl ExifStudioApp {
             pending_open_video: None,
             pending_quarantine: None,
             pending_delete: None,
+            pending_date_session: None,
             map_service,
             map_modal: None,
             map_modal_seq: 0,
@@ -405,7 +407,7 @@ impl ExifStudioApp {
         if let Some(index) = self
             .tabs
             .iter()
-            .position(|tab| same_folder(&tab.canonical, &canonical))
+            .position(|tab| tab.date_filter.is_none() && same_folder(&tab.canonical, &canonical))
         {
             self.active = Some(index);
             if let Some(view) = self.start_view.take() {
@@ -440,6 +442,75 @@ impl ExifStudioApp {
         let index = self.tabs.len() - 1;
         self.active = Some(index);
         self.scan_tab_at(index, select);
+    }
+
+    pub(super) fn request_date_session(
+        &mut self,
+        source_tab_id: u64,
+        filter: tab::DateScopeFilter,
+    ) {
+        self.pending_date_session = Some((source_tab_id, filter));
+    }
+
+    fn open_date_session(&mut self, source_tab_id: u64, filter: tab::DateScopeFilter) {
+        let Some(source) = self.tabs.iter().find(|t| t.id == source_tab_id) else {
+            return;
+        };
+        let canonical = source.canonical.clone();
+        if let Some(existing_idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.date_filter == Some(filter) && same_folder(&t.canonical, &canonical))
+        {
+            self.active = Some(existing_idx);
+            self.tabs[existing_idx].view = ViewTab::Browse;
+            self.tabs[existing_idx].bump_transition();
+            return;
+        }
+        let matched: Vec<MediaEntry> = source
+            .entries
+            .iter()
+            .filter(|e| filter.matches(e))
+            .cloned()
+            .collect();
+        if matched.is_empty() {
+            self.set_toast(
+                ToastKind::Info,
+                i18n::tr(
+                    "该时间范围内没有匹配的照片",
+                    "No photos found in that time range",
+                ),
+            );
+            return;
+        }
+        let count = matched.len();
+        let total_bytes: u64 = matched.iter().map(|e| e.size).sum();
+        let folder = source.folder.clone();
+        let recursive = source.recursive;
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
+        let mut new_tab = FolderTab::new(id, folder, canonical);
+        new_tab.entries = matched;
+        new_tab.image_count = count;
+        new_tab.total_bytes = total_bytes;
+        new_tab.recursive = recursive;
+        new_tab.date_filter = Some(filter);
+        new_tab.view = ViewTab::Browse;
+        new_tab.entry_index_dirty = true;
+        new_tab.filter_dirty = true;
+        new_tab.stats_dirty = true;
+        new_tab.rebuild_entry_index();
+        self.tabs.push(new_tab);
+        self.active = Some(self.tabs.len() - 1);
+        let scope_label = filter.label();
+        self.set_toast(
+            ToastKind::Success,
+            if i18n::is_en() {
+                format!("Opened {scope_label} session ({count} photos)")
+            } else {
+                format!("已新开「{scope_label}」会话（{count} 张照片）")
+            },
+        );
     }
 
     pub(super) fn choose_folder(&mut self, ctx: &egui::Context) {
@@ -2643,6 +2714,9 @@ impl eframe::App for ExifStudioApp {
                         .inner_margin(Margin::symmetric(18, 14)),
                 )
                 .show(ui, |ui| self.show_welcome(ui));
+        }
+        if let Some((src_id, filter)) = self.pending_date_session.take() {
+            self.open_date_session(src_id, filter);
         }
 
         let non_lightbox_modal = self.show_settings

@@ -196,6 +196,11 @@ pub fn refresh_filter(
             {
                 return false;
             }
+            if let Some(date_filter) = tab.date_filter
+                && !date_filter.matches(entry)
+            {
+                return false;
+            }
             if query.is_empty() {
                 return true;
             }
