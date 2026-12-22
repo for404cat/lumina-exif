@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align, Align2, Color32, Frame, Id, Label, Layout, Margin, Order, Rect, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
+    self, Align, Align2, Frame, Id, Label, Layout, Margin, Order, Rect, RichText, ScrollArea,
+    Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 use crate::i18n;
@@ -755,11 +755,11 @@ fn show_stats_bar_preview_popup(
                         let scale = (img_rect.width() / ts.x.max(1.0))
                             .min(img_rect.height() / ts.y.max(1.0));
                         let fitted = Rect::from_center_size(img_rect.center(), ts * scale);
-                        ui.painter().with_clip_rect(img_rect).image(
-                            tex.id(),
+                        widgets::paint_rounded_image(
+                            &ui.painter().with_clip_rect(img_rect),
                             fitted,
-                            Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
+                            tex.id(),
+                            6,
                         );
                     } else {
                         ui.painter().text(
@@ -904,6 +904,7 @@ fn gps_footprint_section(
             Vec2::new(map_w, map_h),
             Layout::top_down(Align::Min),
             |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 if let Some(clicked_idx) = map_picker::render_footprint_map(
                     ui,
                     map_service,
@@ -928,6 +929,7 @@ fn gps_footprint_section(
             Vec2::new(list_w, map_h),
             Layout::top_down(Align::Min),
             |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 let list_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(list_w, map_h));
                 let list_scroll_armed = update_embedded_scroll_guard(
                     ui.ctx(),

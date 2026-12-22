@@ -667,19 +667,26 @@ impl ExifStudioApp {
             .id_salt(("detail-scroll", tab.id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                self.show_detail_header(ui, tab, &entry);
-                ui.add_space(12.0);
-                self.show_preview(ui, tab, &entry);
-                ui.add_space(10.0);
-                super::helpers::show_quick_facts(ui, &entry);
-                ui.add_space(14.0);
-                self.show_detail_tabs(ui, tab, &entry);
-                ui.add_space(10.0);
-                match tab.detail_tab {
-                    super::tab::DetailTab::Info => self.show_info_tab(ui, tab, &entry),
-                    super::tab::DetailTab::Edit => self.show_edit_tab(ui, tab, &entry),
-                }
-                ui.add_space(20.0);
+                Frame::NONE
+                    .inner_margin(Margin {
+                        right: 10,
+                        ..Default::default()
+                    })
+                    .show(ui, |ui| {
+                        self.show_detail_header(ui, tab, &entry);
+                        ui.add_space(12.0);
+                        self.show_preview(ui, tab, &entry);
+                        ui.add_space(10.0);
+                        super::helpers::show_quick_facts(ui, &entry);
+                        ui.add_space(14.0);
+                        self.show_detail_tabs(ui, tab, &entry);
+                        ui.add_space(10.0);
+                        match tab.detail_tab {
+                            super::tab::DetailTab::Info => self.show_info_tab(ui, tab, &entry),
+                            super::tab::DetailTab::Edit => self.show_edit_tab(ui, tab, &entry),
+                        }
+                        ui.add_space(20.0);
+                    });
             });
     }
 }
@@ -750,26 +757,19 @@ pub(super) fn photo_tile(
             let scale = (image_rect.width() / texture_size.x.max(1.0))
                 .min(image_rect.height() / texture_size.y.max(1.0));
             let fitted = Rect::from_center_size(image_rect.center(), texture_size * scale);
-            ui.painter().with_clip_rect(image_rect).image(
-                texture.id(),
+            widgets::paint_rounded_image(
+                &ui.painter().with_clip_rect(image_rect),
                 fitted,
-                Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
+                texture.id(),
+                5,
             );
-        } else {
-            let color = match entry.kind {
-                MediaKind::Image => p.teal,
-                MediaKind::Video => p.amber,
-            };
+        } else if entry.kind == MediaKind::Image {
             ui.painter().text(
                 image_rect.center(),
                 Align2::CENTER_CENTER,
-                match entry.kind {
-                    MediaKind::Image => "IMG",
-                    MediaKind::Video => "VID",
-                },
+                "IMG",
                 FontId::monospace(10.0),
-                widgets::color_soft(color, 170),
+                widgets::color_soft(p.teal, 170),
             );
         }
 
@@ -950,17 +950,29 @@ pub(super) fn photo_tile(
                     .is_some_and(|position| star_rect.contains(position));
         }
 
-        // 真实 clip-rect 文件名
+        // 省略号单行文件名，绝不把末尾字母劈成半截
         let text_clip = Rect::from_min_max(
             egui::pos2(rect.left() + 6.0, image_rect.bottom() + 2.0),
             egui::pos2(rect.right() - 6.0, rect.bottom() - 2.0),
         );
-        ui.painter().with_clip_rect(text_clip).text(
-            egui::pos2(text_clip.left(), text_clip.center().y),
-            Align2::LEFT_CENTER,
-            &entry.name,
+        let name_color = if selected { p.text } else { p.muted };
+        let mut name_job = egui::text::LayoutJob::simple_singleline(
+            entry.name.clone(),
             FontId::proportional(if width >= 140.0 { 11.5 } else { 10.5 }),
-            if selected { p.text } else { p.muted },
+            name_color,
+        );
+        name_job.wrap.max_width = text_clip.width().max(12.0);
+        name_job.wrap.max_rows = 1;
+        name_job.wrap.break_anywhere = false;
+        name_job.wrap.overflow_character = Some('…');
+        let name_galley = ui.ctx().fonts_mut(|f| f.layout_job(name_job));
+        ui.painter().with_clip_rect(text_clip).galley(
+            egui::pos2(
+                text_clip.left(),
+                text_clip.center().y - name_galley.size().y * 0.5,
+            ),
+            name_galley,
+            name_color,
         );
 
         ui.painter().rect_stroke(

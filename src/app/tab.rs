@@ -482,6 +482,7 @@ pub struct FolderTab {
     pub duplicates_waterfall_width_sig: u32,
     pub stats_clusters_wheel_armed: bool,
     pub stats_clusters_hover_at: Option<f64>,
+    pub duplicates_scroll_anim: Option<(f32, f64)>,
 }
 
 impl FolderTab {
@@ -573,6 +574,7 @@ impl FolderTab {
             duplicates_waterfall_width_sig: 0,
             stats_clusters_wheel_armed: false,
             stats_clusters_hover_at: None,
+            duplicates_scroll_anim: None,
         }
     }
 
@@ -846,6 +848,7 @@ impl FolderTab {
         self.duplicates_cursor_anchor = (usize::MAX, usize::MAX);
         self.duplicates_waterfall_heights.clear();
         self.duplicates_page_input.clear();
+        self.duplicates_scroll_anim = None;
     }
 }
 

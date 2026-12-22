@@ -2832,7 +2832,7 @@ fn install_fonts(ctx: &egui::Context) {
                 .font_data
                 .insert("cjk".to_string(), Arc::new(FontData::from_owned(bytes)));
             if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
-                family.insert(1.min(family.len()), "cjk".to_string());
+                family.insert(0, "cjk".to_string());
             }
             if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
                 family.insert(1.min(family.len()), "cjk".to_string());

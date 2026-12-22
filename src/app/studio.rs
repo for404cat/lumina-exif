@@ -448,6 +448,7 @@ impl ExifStudioApp {
                 Vec2::new(preview_w, pane_h),
                 Layout::top_down(Align::Min),
                 |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     ui.set_min_width(preview_w);
                     ui.set_max_width(preview_w);
                     widgets::split_row(
@@ -519,6 +520,7 @@ impl ExifStudioApp {
                 Vec2::new(ctrl_w, pane_h),
                 Layout::top_down(Align::Min),
                 |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     ui.set_min_width(ctrl_w);
                     ui.set_max_width(ctrl_w);
                     ScrollArea::vertical()

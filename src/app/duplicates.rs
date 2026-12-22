@@ -238,7 +238,30 @@ impl ExifStudioApp {
             .id_salt(("duplicates-scroll", tab.id))
             .auto_shrink([false, false]);
         if scroll_top {
+            tab.duplicates_scroll_anim = None;
             scroll_area = scroll_area.vertical_scroll_offset(0.0);
+        } else if let Some((start_off, start_t)) = tab.duplicates_scroll_anim {
+            let interrupted = ui.ctx().input(|i| {
+                i.pointer.primary_down()
+                    || i.raw
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+            });
+            if interrupted {
+                tab.duplicates_scroll_anim = None;
+            } else {
+                const SCROLL_TOP_ANIM_SECS: f64 = 0.28;
+                let t = ((now - start_t) / SCROLL_TOP_ANIM_SECS).clamp(0.0, 1.0) as f32;
+                let ease = 1.0 - (1.0 - t).powi(3);
+                let target_y = (start_off * (1.0 - ease)).max(0.0);
+                scroll_area = scroll_area.vertical_scroll_offset(target_y);
+                if t >= 1.0 {
+                    tab.duplicates_scroll_anim = None;
+                } else {
+                    ui.ctx().request_repaint();
+                }
+            }
         }
 
         let scroll_out = scroll_area.show(ui, |ui| {
@@ -754,21 +777,34 @@ impl ExifStudioApp {
             ui.ctx().request_repaint();
         }
 
-        // 双列瀑布流右下角悬浮「回到顶部」按钮
-        if layout == DuplicatesLayout::Waterfall && scroll_out.state.clamped_offset().y >= 420.0 {
-            let btn_pos = scroll_out.inner_rect.right_bottom() - Vec2::new(56.0, 52.0);
+        // 双列瀑布流右下角悬浮「回到顶部」按钮（淡入上浮显隐 + cubic ease-out 平滑回顶，滚轮/拖拽即打断）
+        let show_btt =
+            layout == DuplicatesLayout::Waterfall && scroll_out.state.clamped_offset().y >= 420.0;
+        let btt_vis =
+            ui.ctx()
+                .animate_bool_with_time(Id::unique(("dup-btt-vis", tab.id)), show_btt, 0.18);
+        if btt_vis > 0.01 {
+            let slide_y = (1.0 - btt_vis) * 10.0;
+            let base_pos = scroll_out.inner_rect.right_bottom() - Vec2::new(56.0, 52.0 - slide_y);
             egui::Area::new(Id::unique(("dup-back-to-top", tab.id)))
                 .order(Order::Foreground)
-                .fixed_pos(btn_pos)
+                .fixed_pos(base_pos)
+                .interactable(show_btt)
                 .show(ui.ctx(), |ui| {
+                    ui.set_opacity(btt_vis);
                     let (btn_rect, resp) =
                         ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
-                    let hovered = resp.hovered();
+                    let hovered = resp.hovered() && show_btt;
                     if hovered {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
+                    let draw_rect = if hovered {
+                        btn_rect.translate(Vec2::new(0.0, -1.5))
+                    } else {
+                        btn_rect
+                    };
                     ui.painter().rect_filled(
-                        btn_rect,
+                        draw_rect,
                         12,
                         if hovered {
                             p.surface_hover
@@ -777,12 +813,12 @@ impl ExifStudioApp {
                         },
                     );
                     ui.painter().rect_stroke(
-                        btn_rect,
+                        draw_rect,
                         12,
                         Stroke::new(1.2, if hovered { p.ice } else { p.border_strong }),
                         egui::StrokeKind::Inside,
                     );
-                    let c = btn_rect.center();
+                    let c = draw_rect.center();
                     let arrow_col = if hovered { p.ice } else { p.text };
                     let stroke = Stroke::new(2.0, arrow_col);
                     ui.painter().line_segment(
@@ -797,12 +833,14 @@ impl ExifStudioApp {
                         [egui::pos2(c.x + 5.5, c.y - 1.5), egui::pos2(c.x, c.y - 7.0)],
                         stroke,
                     );
-                    if resp
-                        .on_hover_text(i18n::tr("回到顶部", "Back to top"))
-                        .clicked()
+                    if show_btt
+                        && resp
+                            .on_hover_text(i18n::tr("回到顶部", "Back to top"))
+                            .clicked()
                     {
-                        tab.duplicates_scroll_top = true;
+                        let cur = scroll_out.state.clamped_offset().y.min(2600.0);
                         tab.duplicates_start = 0;
+                        tab.duplicates_scroll_anim = Some((cur, now));
                         ui.ctx().request_repaint();
                     }
                 });
@@ -1764,12 +1802,7 @@ fn filmstrip_thumb(
         let ts = tex.size_vec2();
         let scale = (inner.width() / ts.x.max(1.0)).min(inner.height() / ts.y.max(1.0));
         let fitted = Rect::from_center_size(inner.center(), ts * scale);
-        ui.painter().with_clip_rect(inner).image(
-            tex.id(),
-            fitted,
-            Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        widgets::paint_rounded_image(&ui.painter().with_clip_rect(inner), fitted, tex.id(), 4);
     }
     let tag = if is_base {
         i18n::tr("基准", "Base").to_string()
@@ -2230,11 +2263,11 @@ fn duplicate_item_tile(
             let scale =
                 (image_rect.width() / ts.x.max(1.0)).min(image_rect.height() / ts.y.max(1.0));
             let fitted = Rect::from_center_size(image_rect.center(), ts * scale);
-            ui.painter().with_clip_rect(image_rect).image(
-                tex.id(),
+            widgets::paint_rounded_image(
+                &ui.painter().with_clip_rect(image_rect),
                 fitted,
-                Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
+                tex.id(),
+                6,
             );
         }
 

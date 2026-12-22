@@ -116,7 +116,20 @@ pub fn palette_ctx(ctx: &egui::Context) -> Palette {
 }
 
 pub fn color_soft(color: Color32, alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+    let [r, g, b, _] = color.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, alpha)
+}
+
+/// 等比矩形 GPU 圆角纹理绘制：绝不拉伸图片比例，仅对实际 `rect` 裁出贴合外框的平滑圆角。
+pub fn paint_rounded_image(
+    painter: &egui::Painter,
+    rect: Rect,
+    tex_id: egui::TextureId,
+    radius: u8,
+) {
+    let shape = egui::epaint::RectShape::filled(rect, radius, Color32::WHITE)
+        .with_texture(tex_id, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)));
+    painter.add(shape);
 }
 
 /// 在根 `Ui` 最底层绘制克制的「白露未晞」双瞳氛围底纹（左上冰蓝柔光 + 右下暖珀柔光）。
@@ -233,12 +246,12 @@ fn acrylic_frame<R>(ui: &mut Ui, radius: u8, margin: Margin, add: impl FnOnce(&m
             add(ui)
         });
     let rect = inner.response.rect;
-    if rect.width() > 24.0 && ui.is_rect_visible(rect) {
+    if p.dark && rect.width() > 24.0 && ui.is_rect_visible(rect) {
         let inset = radius as f32;
         ui.painter().line_segment(
             [
-                Pos2::new(rect.left() + inset, rect.top() + 0.8),
-                Pos2::new(rect.right() - inset, rect.top() + 0.8),
+                Pos2::new(rect.left() + inset, rect.top() + 1.2),
+                Pos2::new(rect.right() - inset, rect.top() + 1.2),
             ],
             Stroke::new(1.0, p.sheen),
         );
@@ -450,11 +463,8 @@ pub fn button_tinted_widget(ui: &Ui, text: &str, color: Color32) -> egui::Button
 pub fn button_ghost_widget(ui: &Ui, text: &str) -> egui::Button<'static> {
     let p = palette(ui);
     egui::Button::new(RichText::new(text.to_string()).size(12.0).color(p.muted))
-        .fill(color_soft(p.surface_soft, if p.dark { 110 } else { 150 }))
-        .stroke(Stroke::new(
-            1.0,
-            color_soft(p.border, if p.dark { 150 } else { 180 }),
-        ))
+        .fill(color_soft(p.surface_soft, if p.dark { 100 } else { 140 }))
+        .stroke(Stroke::new(1.0, p.border))
         .corner_radius(8)
         .min_size(Vec2::new(0.0, BTN_HEIGHT))
 }
@@ -1181,6 +1191,20 @@ mod tests {
             spin_rect.top() >= row_rect.top() - 0.5
                 && spin_rect.bottom() <= row_rect.bottom() + 0.5,
             "spinner ({spin_rect:?}) 必须严格落在 19px 状态栏行 ({row_rect:?}) 内"
+        );
+    }
+
+    #[test]
+    fn color_soft_preserves_hue_on_semi_transparent_colors() {
+        let light_border = Palette::light().border;
+        let softened = color_soft(light_border, 180);
+        let [r, g, b, a] = softened.to_srgba_unmultiplied();
+        assert_eq!(a, 180);
+        assert!(
+            (r as i16 - 118).abs() <= 3
+                && (g as i16 - 136).abs() <= 3
+                && (b as i16 - 168).abs() <= 3,
+            "color_soft 不得把半透明色预乘暗灰放大，实际 unmultiplied=({r},{g},{b},{a})"
         );
     }
 }

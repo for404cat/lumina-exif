@@ -195,15 +195,10 @@ impl ExifStudioApp {
                     let (rect, response) =
                         ui.allocate_exact_size(Vec2::new(available, height), Sense::click());
                     let image_rect = Rect::from_center_size(rect.center(), size);
-                    ui.painter().image(
-                        texture.id(),
-                        image_rect,
-                        Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+                    widgets::paint_rounded_image(ui.painter(), image_rect, texture.id(), 6);
                     ui.painter().rect_stroke(
                         image_rect,
-                        2,
+                        6,
                         Stroke::new(1.0, p.border),
                         egui::StrokeKind::Outside,
                     );

@@ -1244,12 +1244,7 @@ pub fn show_video_placeholder(
         let scale =
             (rect.width() / texture_size.x.max(1.0)).min(rect.height() / texture_size.y.max(1.0));
         let fitted = Rect::from_center_size(rect.center(), texture_size * scale);
-        painter.image(
-            texture.id(),
-            fitted,
-            Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        widgets::paint_rounded_image(&painter, fitted, texture.id(), 8);
     }
 
     let shade = Rect::from_min_max(
