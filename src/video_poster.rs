@@ -57,9 +57,18 @@ fn read_image(bytes: &[u8]) -> Result<DynamicImage, String> {
     all(unix, not(target_os = "macos"))
 ))]
 fn ffmpeg(path: &Path, size: u32) -> Result<DynamicImage, String> {
+    ffmpeg_at(path, size, "1").or_else(|_| ffmpeg_at(path, size, "0"))
+}
+
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    all(unix, not(target_os = "macos"))
+))]
+fn ffmpeg_at(path: &Path, size: u32, seek: &str) -> Result<DynamicImage, String> {
     let filter = format!("scale='min({size},iw)':-2");
-    let output = Command::new("ffmpeg")
-        .args(["-v", "error", "-ss", "1", "-i"])
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-ss", seek, "-i"])
         .arg(path)
         .args([
             "-frames:v",
@@ -71,7 +80,13 @@ fn ffmpeg(path: &Path, size: u32) -> Result<DynamicImage, String> {
             "-vcodec",
             "png",
             "-",
-        ])
+        ]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd
         .output()
         .map_err(|error| format!("未找到 ffmpeg：{error}"))?;
     if !output.status.success() || output.stdout.is_empty() {

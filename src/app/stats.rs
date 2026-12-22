@@ -366,122 +366,189 @@ fn show_stats_view(
 
             ui.add_space(14.0);
 
-            // 中部核心时间分布（左：年份分布  右：月份柱图；支持双击开新会话、单击/悬停浮出代表图预览）
-            ui.columns(2, |columns| {
-                stats_card(
-                    &mut columns[0],
-                    i18n::tr("拍摄年份分布", "Shots by Year"),
-                    if hover_preview_enabled {
-                        i18n::tr(
-                            "双击开新会话 · 单击/悬停预览",
-                            "Double-click to open · Click/hover preview",
-                        )
-                    } else {
-                        i18n::tr("按 EXIF 拍摄时间 · 双击开新会话", "By EXIF date · Double-click to open")
-                    },
-                    |ui| {
-                        let year_keys: Vec<i32> = if stats.years.len() <= 2 {
-                            stats.years.keys().rev().copied().collect()
+            // 时间分布 + 器材与格式构成（双列最短列自动归位补齐，避免小文件夹出现大片空洞）
+            let year_keys: Vec<i32> = if stats.years.len() <= 2 {
+                stats.years.keys().rev().copied().collect()
+            } else {
+                stats.years.keys().copied().collect()
+            };
+            let format_rows = stats::sorted_counts(&stats.formats, 8);
+            let model_rows = stats::sorted_counts(&stats.models, 8);
+            let make_rows = stats::sorted_counts(&stats.makes, 8);
+            let lens_rows = stats::sorted_counts(&stats.lenses, 8);
+            let res_rows = stats::sorted_counts(&stats.image_resolutions, 6);
+
+            let masonry = plan_stats_masonry(&[
+                (
+                    StatsCardId::Years,
+                    estimate_years_card_height(stats.years.len()),
+                ),
+                (StatsCardId::Months, MONTHS_CARD_HEIGHT),
+                (
+                    StatsCardId::Formats,
+                    estimate_bar_card_height(format_rows.len()),
+                ),
+                (
+                    StatsCardId::Models,
+                    estimate_bar_card_height(model_rows.len()),
+                ),
+                (
+                    StatsCardId::Makes,
+                    estimate_bar_card_height(make_rows.len()),
+                ),
+                (
+                    StatsCardId::Lenses,
+                    estimate_bar_card_height(lens_rows.len()),
+                ),
+                (
+                    StatsCardId::Resolutions,
+                    estimate_bar_card_height(res_rows.len()),
+                ),
+            ]);
+
+            let mut render_card = |ui: &mut Ui, id: StatsCardId| match id {
+                StatsCardId::Years => {
+                    stats_card(
+                        ui,
+                        i18n::tr("拍摄年份分布", "Shots by Year"),
+                        if hover_preview_enabled {
+                            i18n::tr(
+                                "双击开新会话 · 单击/悬停预览",
+                                "Double-click to open · Click/hover preview",
+                            )
                         } else {
-                            stats.years.keys().copied().collect()
-                        };
-                        let inter = render_years_adaptive_interactive(
-                            ui,
-                            &stats.years,
-                            p.amber,
-                            !hover_preview_enabled,
-                        );
-                        for (idx, r) in inter.rects.iter().copied().enumerate() {
-                            if let Some(&y) = year_keys.get(idx) {
-                                bar_anchors.push((StatsBarKey::Year(y), r));
+                            i18n::tr(
+                                "按 EXIF 拍摄时间 · 双击开新会话",
+                                "By EXIF date · Double-click to open",
+                            )
+                        },
+                        |ui| {
+                            let inter = render_years_adaptive_interactive(
+                                ui,
+                                &stats.years,
+                                p.amber,
+                                !hover_preview_enabled,
+                            );
+                            for (idx, r) in inter.rects.iter().copied().enumerate() {
+                                if let Some(&y) = year_keys.get(idx) {
+                                    bar_anchors.push((StatsBarKey::Year(y), r));
+                                }
                             }
-                        }
-                        if let Some(idx) = inter.double_clicked
-                            && let Some(&y) = year_keys.get(idx)
-                        {
-                            *open_session = Some(DateScopeFilter::Year(y));
-                        }
-                        if let Some((idx, r)) = inter.clicked
-                            && let Some(&y) = year_keys.get(idx)
-                        {
-                            *clicked_bar = Some((StatsBarKey::Year(y), r));
-                        }
-                        if let Some((idx, r)) = inter.hovered
-                            && let Some(&y) = year_keys.get(idx)
-                        {
-                            *hovered_bar = Some((StatsBarKey::Year(y), r));
-                        }
-                    },
-                );
-                stats_card(
-                    &mut columns[1],
-                    i18n::tr("月度拍摄节奏", "Monthly Cadence"),
-                    if hover_preview_enabled {
-                        i18n::tr(
-                            "全年 1–12 月 · 双击开新会话",
-                            "Jan–Dec · Double-click to open",
-                        )
-                    } else {
-                        i18n::tr("全年 1–12 月聚合 · 双击开新会话", "Jan–Dec · Double-click to open")
-                    },
-                    |ui| {
-                        let inter = widgets::months_chart_interactive(
-                            ui,
-                            &stats.months,
-                            p.ice,
-                            !hover_preview_enabled,
-                        );
-                        for (idx, r) in inter.rects.iter().copied().enumerate() {
-                            bar_anchors.push((StatsBarKey::Month((idx + 1) as u32), r));
-                        }
-                        if let Some(idx) = inter.double_clicked {
-                            *open_session = Some(DateScopeFilter::Month((idx + 1) as u32));
-                        }
-                        if let Some((idx, r)) = inter.clicked {
-                            *clicked_bar = Some((StatsBarKey::Month((idx + 1) as u32), r));
-                        }
-                        if let Some((idx, r)) = inter.hovered {
-                            *hovered_bar = Some((StatsBarKey::Month((idx + 1) as u32), r));
-                        }
-                    },
-                );
-            });
+                            if let Some(idx) = inter.double_clicked
+                                && let Some(&y) = year_keys.get(idx)
+                            {
+                                *open_session = Some(DateScopeFilter::Year(y));
+                            }
+                            if let Some((idx, r)) = inter.clicked
+                                && let Some(&y) = year_keys.get(idx)
+                            {
+                                *clicked_bar = Some((StatsBarKey::Year(y), r));
+                            }
+                            if let Some((idx, r)) = inter.hovered
+                                && let Some(&y) = year_keys.get(idx)
+                            {
+                                *hovered_bar = Some((StatsBarKey::Year(y), r));
+                            }
+                        },
+                    );
+                }
+                StatsCardId::Months => {
+                    stats_card(
+                        ui,
+                        i18n::tr("月度拍摄节奏", "Monthly Cadence"),
+                        if hover_preview_enabled {
+                            i18n::tr(
+                                "全年 1–12 月 · 双击开新会话",
+                                "Jan–Dec · Double-click to open",
+                            )
+                        } else {
+                            i18n::tr(
+                                "全年 1–12 月聚合 · 双击开新会话",
+                                "Jan–Dec · Double-click to open",
+                            )
+                        },
+                        |ui| {
+                            let inter = widgets::months_chart_interactive(
+                                ui,
+                                &stats.months,
+                                p.ice,
+                                !hover_preview_enabled,
+                            );
+                            for (idx, r) in inter.rects.iter().copied().enumerate() {
+                                bar_anchors.push((StatsBarKey::Month((idx + 1) as u32), r));
+                            }
+                            if let Some(idx) = inter.double_clicked {
+                                *open_session = Some(DateScopeFilter::Month((idx + 1) as u32));
+                            }
+                            if let Some((idx, r)) = inter.clicked {
+                                *clicked_bar = Some((StatsBarKey::Month((idx + 1) as u32), r));
+                            }
+                            if let Some((idx, r)) = inter.hovered {
+                                *hovered_bar = Some((StatsBarKey::Month((idx + 1) as u32), r));
+                            }
+                        },
+                    );
+                }
+                StatsCardId::Formats => {
+                    stats_card(ui, i18n::tr("文件格式构成", "File Formats"), "", |ui| {
+                        widgets::bar_rows(ui, &format_rows, p.ice);
+                    });
+                }
+                StatsCardId::Models => {
+                    stats_card(
+                        ui,
+                        i18n::tr("相机型号 Top", "Top Camera Models"),
+                        "",
+                        |ui| {
+                            widgets::bar_rows(ui, &model_rows, p.amber);
+                        },
+                    );
+                }
+                StatsCardId::Makes => {
+                    stats_card(
+                        ui,
+                        i18n::tr("相机品牌 Top", "Top Camera Makes"),
+                        "",
+                        |ui| {
+                            widgets::bar_rows(ui, &make_rows, p.teal);
+                        },
+                    );
+                }
+                StatsCardId::Lenses => {
+                    stats_card(ui, i18n::tr("镜头 Top", "Top Lenses"), "", |ui| {
+                        widgets::bar_rows(ui, &lens_rows, p.green);
+                    });
+                }
+                StatsCardId::Resolutions => {
+                    stats_card(
+                        ui,
+                        i18n::tr("常用分辨率 Top", "Top Resolutions"),
+                        "",
+                        |ui| {
+                            widgets::bar_rows(ui, &res_rows, p.coffee);
+                        },
+                    );
+                }
+            };
 
-            ui.add_space(14.0);
-
-            // 器材与格式构成（左右双列，留白均衡）
             ui.columns(2, |columns| {
-                let left = &mut columns[0];
-                stats_card(left, i18n::tr("文件格式构成", "File Formats"), "", |ui| {
-                    widgets::bar_rows(ui, &stats::sorted_counts(&stats.formats, 8), p.ice);
-                });
-                left.add_space(12.0);
-                stats_card(left, i18n::tr("相机品牌 Top", "Top Camera Makes"), "", |ui| {
-                    widgets::bar_rows(ui, &stats::sorted_counts(&stats.makes, 8), p.teal);
-                });
-                left.add_space(12.0);
-                stats_card(
-                    left,
-                    i18n::tr("常用分辨率 Top", "Top Resolutions"),
-                    "",
-                    |ui| {
-                        widgets::bar_rows(
-                            ui,
-                            &stats::sorted_counts(&stats.image_resolutions, 6),
-                            p.coffee,
-                        );
-                    },
-                );
-
-                let right = &mut columns[1];
-                stats_card(right, i18n::tr("相机型号 Top", "Top Camera Models"), "", |ui| {
-                    widgets::bar_rows(ui, &stats::sorted_counts(&stats.models, 8), p.amber);
-                });
-                right.add_space(12.0);
-                stats_card(right, i18n::tr("镜头 Top", "Top Lenses"), "", |ui| {
-                    widgets::bar_rows(ui, &stats::sorted_counts(&stats.lenses, 8), p.green);
-                });
+                for (i, &id) in masonry.left.iter().enumerate() {
+                    if i > 0 {
+                        columns[0].add_space(STATS_CARD_GAP);
+                    }
+                    render_card(&mut columns[0], id);
+                }
+                for (i, &id) in masonry.right.iter().enumerate() {
+                    if i > 0 {
+                        columns[1].add_space(STATS_CARD_GAP);
+                    }
+                    render_card(&mut columns[1], id);
+                }
             });
+            if let Some(tail) = masonry.full_width_tail {
+                ui.add_space(STATS_CARD_GAP);
+                render_card(ui, tail);
+            }
 
             ui.add_space(14.0);
 
@@ -537,6 +604,116 @@ fn show_stats_view(
             }
             ui.add_space(24.0);
         });
+}
+
+const STATS_CARD_GAP: f32 = 12.0;
+const MONTHS_CARD_HEIGHT: f32 = 226.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatsCardId {
+    Years,
+    Months,
+    Formats,
+    Models,
+    Makes,
+    Lenses,
+    Resolutions,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StatsMasonryPlan {
+    left: Vec<StatsCardId>,
+    right: Vec<StatsCardId>,
+    full_width_tail: Option<StatsCardId>,
+}
+
+fn estimate_years_card_height(count: usize) -> f32 {
+    match count {
+        0 => 92.0,
+        1..=2 => 68.0 + count as f32 * 30.0,
+        _ => 226.0,
+    }
+}
+
+fn estimate_bar_card_height(count: usize) -> f32 {
+    match count {
+        0 => 92.0,
+        _ => 68.0 + count as f32 * 26.0,
+    }
+}
+
+fn plan_stats_masonry(items: &[(StatsCardId, f32)]) -> StatsMasonryPlan {
+    let mut plan = StatsMasonryPlan::default();
+    let mut left_h = 0.0_f32;
+    let mut right_h = 0.0_f32;
+
+    let height_of = |id: StatsCardId| {
+        items
+            .iter()
+            .find(|(item_id, _)| *item_id == id)
+            .map(|(_, h)| *h)
+            .unwrap_or(0.0)
+    };
+    let push_left = |plan: &mut StatsMasonryPlan, left_h: &mut f32, id: StatsCardId, h: f32| {
+        if !plan.left.is_empty() {
+            *left_h += STATS_CARD_GAP;
+        }
+        plan.left.push(id);
+        *left_h += h;
+    };
+    let push_right = |plan: &mut StatsMasonryPlan, right_h: &mut f32, id: StatsCardId, h: f32| {
+        if !plan.right.is_empty() {
+            *right_h += STATS_CARD_GAP;
+        }
+        plan.right.push(id);
+        *right_h += h;
+    };
+
+    // 固定将年份分布锚定左上、月度节奏锚定右上，其余卡片按最短列贪心自动补齐
+    for &(id, h) in items {
+        if id == StatsCardId::Years {
+            push_left(&mut plan, &mut left_h, id, h);
+        } else if id == StatsCardId::Months {
+            push_right(&mut plan, &mut right_h, id, h);
+        }
+    }
+    for &(id, h) in items {
+        if matches!(id, StatsCardId::Years | StatsCardId::Months) {
+            continue;
+        }
+        if left_h <= right_h {
+            push_left(&mut plan, &mut left_h, id, h);
+        } else {
+            push_right(&mut plan, &mut right_h, id, h);
+        }
+    }
+
+    let diff = (left_h - right_h).abs();
+    if diff > 110.0 {
+        let left_taller = left_h > right_h;
+        let col = if left_taller { &plan.left } else { &plan.right };
+        if col.len() >= 2
+            && let Some(&last_id) = col.last()
+            && last_id != StatsCardId::Months
+        {
+            let last_h = height_of(last_id) + STATS_CARD_GAP;
+            let (new_left, new_right) = if left_taller {
+                ((left_h - last_h).max(0.0), right_h)
+            } else {
+                (left_h, (right_h - last_h).max(0.0))
+            };
+            if diff - (new_left - new_right).abs() >= 40.0 {
+                if left_taller {
+                    plan.left.pop();
+                } else {
+                    plan.right.pop();
+                }
+                plan.full_width_tail = Some(last_id);
+            }
+        }
+    }
+
+    plan
 }
 
 fn stats_card(ui: &mut Ui, title: &str, hint: &str, add: impl FnOnce(&mut Ui)) {
@@ -1073,9 +1250,61 @@ fn video_stats_section(ui: &mut Ui, stats: &Stats) {
         );
     });
     ui.add_space(10.0);
-    let has_makes = !stats.video_makes.is_empty();
+    let codecs = stats::sorted_counts(&stats.video_codecs, 8);
+    let resolutions = stats::sorted_counts(&stats.video_resolutions, 8);
+    let makes = stats::sorted_counts(&stats.video_makes, 6);
+    let has_makes = !makes.is_empty();
     let has_years = !stats.video_years.is_empty();
+
+    let mut left_h = estimate_bar_card_height(codecs.len());
+    let mut right_h = estimate_bar_card_height(resolutions.len());
+    let years_in_left = if has_years {
+        let in_left = left_h <= right_h;
+        let h = if stats.video_years.len() <= 2 {
+            28.0 + stats.video_years.len() as f32 * 30.0
+        } else {
+            190.0
+        };
+        if in_left {
+            left_h += 12.0 + h;
+        } else {
+            right_h += 12.0 + h;
+        }
+        Some(in_left)
+    } else {
+        None
+    };
+    let makes_in_left = if has_makes {
+        let in_left = left_h <= right_h;
+        Some(in_left)
+    } else {
+        None
+    };
+
     ui.columns(2, |columns| {
+        let render_years = |ui: &mut Ui| {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(i18n::tr("视频拍摄年份", "Video Capture Years"))
+                    .size(11.5)
+                    .strong()
+                    .color(p.coffee),
+            );
+            ui.add_space(4.0);
+            render_years_adaptive(ui, &stats.video_years, p.teal);
+        };
+        let render_makes = |ui: &mut Ui| {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(i18n::tr("拍摄设备", "Video Devices"))
+                    .size(11.5)
+                    .strong()
+                    .color(p.coffee),
+            );
+            ui.add_space(4.0);
+            widgets::bar_rows(ui, &makes, p.green);
+        };
+
         columns[0].label(
             RichText::new(i18n::tr("视频编码", "Video Codecs"))
                 .size(11.5)
@@ -1083,38 +1312,13 @@ fn video_stats_section(ui: &mut Ui, stats: &Stats) {
                 .color(p.coffee),
         );
         columns[0].add_space(4.0);
-        widgets::bar_rows(
-            &mut columns[0],
-            &stats::sorted_counts(&stats.video_codecs, 8),
-            p.ice,
-        );
+        widgets::bar_rows(&mut columns[0], &codecs, p.ice);
 
-        if has_years {
-            columns[0].add_space(12.0);
-            columns[0].label(
-                RichText::new(i18n::tr("视频拍摄年份", "Video Capture Years"))
-                    .size(11.5)
-                    .strong()
-                    .color(p.coffee),
-            );
-            columns[0].add_space(4.0);
-            render_years_adaptive(&mut columns[0], &stats.video_years, p.teal);
+        if years_in_left == Some(true) {
+            render_years(&mut columns[0]);
         }
-
-        if has_makes {
-            columns[0].add_space(12.0);
-            columns[0].label(
-                RichText::new(i18n::tr("拍摄设备", "Video Devices"))
-                    .size(11.5)
-                    .strong()
-                    .color(p.coffee),
-            );
-            columns[0].add_space(4.0);
-            widgets::bar_rows(
-                &mut columns[0],
-                &stats::sorted_counts(&stats.video_makes, 6),
-                p.green,
-            );
+        if makes_in_left == Some(true) {
+            render_makes(&mut columns[0]);
         }
 
         columns[1].label(
@@ -1124,11 +1328,14 @@ fn video_stats_section(ui: &mut Ui, stats: &Stats) {
                 .color(p.coffee),
         );
         columns[1].add_space(4.0);
-        widgets::bar_rows(
-            &mut columns[1],
-            &stats::sorted_counts(&stats.video_resolutions, 8),
-            p.amber,
-        );
+        widgets::bar_rows(&mut columns[1], &resolutions, p.amber);
+
+        if years_in_left == Some(false) {
+            render_years(&mut columns[1]);
+        }
+        if makes_in_left == Some(false) {
+            render_makes(&mut columns[1]);
+        }
     });
 }
 
@@ -1290,5 +1497,66 @@ mod tests {
         });
         run_frame(r5, &mut armed, &mut hover_at, &mut inner_center);
         assert!(armed, "点击聚点栏任意位置后应立即解锁滚轮");
+    }
+
+    #[test]
+    fn masonry_plan_balances_sparse_and_dense_stats_without_large_gaps() {
+        let count_all = |plan: &StatsMasonryPlan| -> usize {
+            plan.left.len() + plan.right.len() + usize::from(plan.full_width_tail.is_some())
+        };
+        let contains = |plan: &StatsMasonryPlan, id: StatsCardId| {
+            plan.left.contains(&id) || plan.right.contains(&id) || plan.full_width_tail == Some(id)
+        };
+
+        // 157_PANA 类稀疏场景：仅 1 个年份，Formats 应自动顶到 Years 下方补齐左上空洞
+        let sparse = plan_stats_masonry(&[
+            (StatsCardId::Years, estimate_years_card_height(1)),
+            (StatsCardId::Months, MONTHS_CARD_HEIGHT),
+            (StatsCardId::Formats, estimate_bar_card_height(3)),
+            (StatsCardId::Models, estimate_bar_card_height(2)),
+            (StatsCardId::Makes, estimate_bar_card_height(2)),
+            (StatsCardId::Lenses, estimate_bar_card_height(1)),
+            (StatsCardId::Resolutions, estimate_bar_card_height(2)),
+        ]);
+        assert_eq!(count_all(&sparse), 7);
+        assert_eq!(sparse.left.first(), Some(&StatsCardId::Years));
+        assert_eq!(sparse.left.get(1), Some(&StatsCardId::Formats));
+        assert_eq!(sparse.right.first(), Some(&StatsCardId::Months));
+
+        // 极度偏斜场景：左列塞入高卡导致差值 > 110 且弹出末卡显著改善平衡 -> 触发 full_width_tail
+        let skewed = plan_stats_masonry(&[
+            (StatsCardId::Years, estimate_years_card_height(1)),
+            (StatsCardId::Months, MONTHS_CARD_HEIGHT),
+            (StatsCardId::Formats, 120.0),
+            (StatsCardId::Models, 120.0),
+            (StatsCardId::Makes, 226.0),
+            (StatsCardId::Lenses, 100.0),
+            (StatsCardId::Resolutions, 224.0),
+        ]);
+        assert_eq!(count_all(&skewed), 7);
+        assert_eq!(skewed.full_width_tail, Some(StatsCardId::Resolutions));
+
+        // 密集多年份场景：全部 7 张卡片均仅出现一次
+        let dense = plan_stats_masonry(&[
+            (StatsCardId::Years, estimate_years_card_height(6)),
+            (StatsCardId::Months, MONTHS_CARD_HEIGHT),
+            (StatsCardId::Formats, estimate_bar_card_height(6)),
+            (StatsCardId::Models, estimate_bar_card_height(8)),
+            (StatsCardId::Makes, estimate_bar_card_height(5)),
+            (StatsCardId::Lenses, estimate_bar_card_height(8)),
+            (StatsCardId::Resolutions, estimate_bar_card_height(6)),
+        ]);
+        assert_eq!(count_all(&dense), 7);
+        for id in [
+            StatsCardId::Years,
+            StatsCardId::Months,
+            StatsCardId::Formats,
+            StatsCardId::Models,
+            StatsCardId::Makes,
+            StatsCardId::Lenses,
+            StatsCardId::Resolutions,
+        ] {
+            assert!(contains(&dense, id), "缺少卡片 {id:?}");
+        }
     }
 }

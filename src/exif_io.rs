@@ -66,7 +66,8 @@ pub fn read_image_info(path: &Path) -> (ImageInfo, Option<String>) {
         info.has_exif = exif.fields().len() > 0;
         info.make = find_ascii(exif, Tag::Make);
         info.model = find_ascii(exif, Tag::Model);
-        info.lens = find_ascii(exif, Tag::LensModel);
+        info.lens = find_ascii(exif, Tag::LensModel)
+            .or_else(|| find_makernote_lens(exif, info.make.as_deref()));
         info.iso = find_uint(exif, Tag::PhotographicSensitivity)
             .or_else(|| find_uint(exif, Tag::ISOSpeed));
         info.f_number = find_rational(exif, Tag::FNumber);
@@ -132,10 +133,14 @@ fn groups_from_exif(exif: &exif::Exif) -> Vec<ExifGroup> {
     let mut shooting = Vec::new();
     let mut location = Vec::new();
     let mut interop = Vec::new();
+    let mut has_lens_model = false;
 
     for field in exif.fields() {
         if field.ifd_num == In::THUMBNAIL || is_noise_tag(field.tag) {
             continue;
+        }
+        if field.tag == Tag::LensModel {
+            has_lens_model = true;
         }
         let Some(value) = field_text(field, exif) else {
             continue;
@@ -153,6 +158,15 @@ fn groups_from_exif(exif: &exif::Exif) -> Vec<ExifGroup> {
             Context::Interop => interop.push(item),
             _ => base.push(item),
         }
+    }
+
+    if !has_lens_model
+        && let Some(lens) = find_makernote_lens(exif, find_ascii(exif, Tag::Make).as_deref())
+    {
+        shooting.push(ExifField {
+            label: "镜头型号".to_string(),
+            value: lens,
+        });
     }
 
     let mut groups = Vec::new();
@@ -382,6 +396,97 @@ fn find_ascii(exif: &exif::Exif, tag: Tag) -> Option<String> {
     ascii_value(field)
 }
 
+pub fn make_has_makernote_lens_fallback(make: Option<&str>) -> bool {
+    make.is_some_and(|raw| {
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("panasonic") || lower.contains("leica") || lower.contains("canon")
+    })
+}
+
+fn find_makernote_lens(exif: &exif::Exif, make: Option<&str>) -> Option<String> {
+    let tiff_buf = exif.buf();
+    let little_endian = match tiff_buf.get(0..2) {
+        Some(b"II") => true,
+        Some(b"MM") => false,
+        _ => return None,
+    };
+    let field = find_field(exif, Tag::MakerNote)?;
+    let Value::Undefined(bytes, _) = &field.value else {
+        return None;
+    };
+    if bytes.starts_with(b"Panasonic\0\0\0") && bytes.len() >= 14 {
+        read_ifd_ascii_tag(&bytes[12..], tiff_buf, little_endian, 0x0051)
+    } else if make.is_some_and(|m| m.to_ascii_lowercase().contains("canon")) {
+        read_ifd_ascii_tag(bytes, tiff_buf, little_endian, 0x0095)
+    } else {
+        None
+    }
+}
+
+fn read_ifd_ascii_tag(
+    ifd: &[u8],
+    tiff_buf: &[u8],
+    little_endian: bool,
+    target_tag: u16,
+) -> Option<String> {
+    let read_u16 = |slice: &[u8], off: usize| -> Option<u16> {
+        let bytes: [u8; 2] = slice.get(off..off + 2)?.try_into().ok()?;
+        Some(if little_endian {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        })
+    };
+    let read_u32 = |slice: &[u8], off: usize| -> Option<u32> {
+        let bytes: [u8; 4] = slice.get(off..off + 4)?.try_into().ok()?;
+        Some(if little_endian {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
+    };
+    let count = read_u16(ifd, 0)? as usize;
+    if count > 512 {
+        return None;
+    }
+    let table_end = 2usize.checked_add(count.checked_mul(12)?)?;
+    if table_end > ifd.len() {
+        return None;
+    }
+    for i in 0..count {
+        let entry_off = 2 + i * 12;
+        let entry = ifd.get(entry_off..entry_off + 12)?;
+        let tag = read_u16(entry, 0)?;
+        let typ = read_u16(entry, 2)?;
+        let val_count = read_u32(entry, 4)? as usize;
+        if tag != target_tag || typ != 2 || val_count == 0 {
+            continue;
+        }
+        let raw = if val_count <= 4 {
+            entry.get(8..8 + val_count)?
+        } else {
+            if val_count > 256 {
+                return None;
+            }
+            let data_off = read_u32(entry, 8)? as usize;
+            let end = data_off.checked_add(val_count)?;
+            tiff_buf.get(data_off..end)?
+        };
+        let trimmed_bytes = raw.split(|b| *b == 0).next().unwrap_or(raw);
+        let text = String::from_utf8_lossy(trimmed_bytes);
+        let text = text.trim();
+        if text.is_empty() || text.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        let upper = text.to_ascii_uppercase();
+        if matches!(upper.as_str(), "N/A" | "NO-LENS" | "NONE" | "UNKNOWN") {
+            return None;
+        }
+        return Some(text.to_string());
+    }
+    None
+}
+
 fn ascii_value(field: &Field) -> Option<String> {
     match &field.value {
         Value::Ascii(parts) => parts.first().and_then(|bytes| {
@@ -550,6 +655,15 @@ pub fn read_editable(path: &Path) -> Result<EditFields, String> {
     fields.model = string_tag(&meta, &ExifTag::Model(String::new()));
     fields.lens_make = string_tag(&meta, &ExifTag::LensMake(String::new()));
     fields.lens_model = string_tag(&meta, &ExifTag::LensModel(String::new()));
+    if fields.lens_model.trim().is_empty()
+        && let Ok(exif) = read_exif(path)
+        && let Some(lens) = find_makernote_lens(
+            &exif,
+            (!fields.make.trim().is_empty()).then_some(fields.make.as_str()),
+        )
+    {
+        fields.lens_model = lens;
+    }
     fields.date_time_original = string_tag(&meta, &ExifTag::DateTimeOriginal(String::new()));
     fields.offset_time_original = string_tag(&meta, &ExifTag::OffsetTimeOriginal(String::new()));
     fields.user_comment = user_comment_tag(&meta);
@@ -1237,5 +1351,133 @@ mod tests {
         let mut fields = full_fields();
         fields.orientation = 9;
         assert!(save_edits(&path, &fields, false).is_err());
+    }
+
+    fn build_panasonic_makernote_jpeg(path: &Path, lens_value: &str) {
+        let base_path = path.with_extension("base.jpg");
+        let image: ImageBuffer<Rgb<u8>, Vec<u8>> =
+            ImageBuffer::from_fn(8, 8, |x, y| Rgb([(x * 20) as u8, (y * 20) as u8, 80]));
+        image.save(&base_path).unwrap();
+        let jpeg_bytes = fs::read(&base_path).unwrap();
+        let _ = fs::remove_file(&base_path);
+
+        let make = b"Panasonic\0";
+        let lens_bytes = lens_value.as_bytes();
+        let lens_count = lens_bytes.len() as u32;
+
+        // TIFF little-endian layout (offsets relative to TIFF start):
+        // 0..8:   header ("II", 42, IFD0 offset = 8)
+        // 8..38:  IFD0 (2 entries: Make=0x010F, ExifIFDPointer=0x8769) + next IFD (0)
+        // 38..48: Make ASCII data ("Panasonic\0")
+        // 48..66: ExifIFD (1 entry: MakerNote=0x927C) + next IFD (0)
+        // 66..:   MakerNote = b"Panasonic\0\0\0" (12) + IFD (1 entry: 0x0051) (2+12+4=18)
+        // 96..:   lens ASCII data
+        let mn_offset: u32 = 66;
+        let mn_header = b"Panasonic\0\0\0";
+        let lens_offset: u32 = mn_offset + mn_header.len() as u32 + 18;
+        let mn_len: u32 = mn_header.len() as u32 + 18;
+
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+
+        // IFD0: 2 entries
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        // Make (0x010F), ASCII (2), len 10, offset 38
+        tiff.extend_from_slice(&0x010Fu16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&(make.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&38u32.to_le_bytes());
+        // ExifIFDPointer (0x8769), LONG (4), count 1, offset 48
+        tiff.extend_from_slice(&0x8769u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&48u32.to_le_bytes());
+        // Next IFD = 0
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), 38);
+
+        tiff.extend_from_slice(make);
+        assert_eq!(tiff.len(), 48);
+
+        // ExifIFD: 1 entry (MakerNote 0x927C, UNDEFINED 7)
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x927Cu16.to_le_bytes());
+        tiff.extend_from_slice(&7u16.to_le_bytes());
+        tiff.extend_from_slice(&mn_len.to_le_bytes());
+        tiff.extend_from_slice(&mn_offset.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), mn_offset as usize);
+
+        // Panasonic MakerNote
+        tiff.extend_from_slice(mn_header);
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        // Tag 0x0051 (LensType), ASCII (2)
+        tiff.extend_from_slice(&0x0051u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&lens_count.to_le_bytes());
+        tiff.extend_from_slice(&lens_offset.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), lens_offset as usize);
+
+        tiff.extend_from_slice(lens_bytes);
+
+        let mut app1_payload = Vec::with_capacity(6 + tiff.len());
+        app1_payload.extend_from_slice(b"Exif\0\0");
+        app1_payload.extend_from_slice(&tiff);
+        let app1_len = (app1_payload.len() + 2) as u16;
+
+        let mut out = Vec::with_capacity(jpeg_bytes.len() + app1_payload.len() + 4);
+        out.extend_from_slice(&jpeg_bytes[..2]); // SOI
+        out.extend_from_slice(&[0xFF, 0xE1]); // APP1
+        out.extend_from_slice(&app1_len.to_be_bytes());
+        out.extend_from_slice(&app1_payload);
+        out.extend_from_slice(&jpeg_bytes[2..]);
+        fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn reads_panasonic_makernote_lens_when_standard_lens_model_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_path = dir.path().join("pana_valid.jpg");
+        build_panasonic_makernote_jpeg(&valid_path, "LUMIX S 20-60/F3.5-5.6     \0");
+
+        let (info, error) = read_image_info(&valid_path);
+        assert!(error.is_none(), "error = {error:?}");
+        assert_eq!(info.make.as_deref(), Some("Panasonic"));
+        assert_eq!(info.lens.as_deref(), Some("LUMIX S 20-60/F3.5-5.6"));
+
+        let groups = read_image_details(&valid_path).unwrap();
+        let shooting = groups
+            .iter()
+            .find(|g| g.name == "拍摄参数")
+            .expect("缺少拍摄参数分组");
+        assert!(
+            shooting
+                .fields
+                .iter()
+                .any(|f| f.label == "镜头型号" && f.value == "LUMIX S 20-60/F3.5-5.6")
+        );
+
+        let editable = read_editable(&valid_path).unwrap();
+        assert_eq!(editable.lens_model, "LUMIX S 20-60/F3.5-5.6");
+
+        let placeholder_path = dir.path().join("pana_nolens.jpg");
+        build_panasonic_makernote_jpeg(&placeholder_path, "NO-LENS\0");
+        let (placeholder_info, error) = read_image_info(&placeholder_path);
+        assert!(error.is_none(), "error = {error:?}");
+        assert_eq!(placeholder_info.lens, None);
+    }
+
+    #[test]
+    #[ignore = "需要本机 F:\\157_PANA\\PANA0366.JPG 实拍松下 DC-S1 原图（只读）"]
+    fn live_panasonic_dc_s1_reads_makernote_lens() {
+        let path = Path::new(r"F:\157_PANA\PANA0366.JPG");
+        let (info, error) = read_image_info(path);
+        assert!(error.is_none(), "error = {error:?}");
+        assert_eq!(info.make.as_deref(), Some("Panasonic"));
+        assert_eq!(info.model.as_deref(), Some("DC-S1"));
+        assert_eq!(info.lens.as_deref(), Some("LUMIX S 20-60/F3.5-5.6"));
     }
 }

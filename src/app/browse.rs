@@ -775,11 +775,30 @@ pub(super) fn photo_tile(
 
         if entry.kind == MediaKind::Video {
             let center = image_rect.center();
-            ui.painter().circle_filled(
-                center,
-                13.0,
-                Color32::from_rgba_unmultiplied(10, 14, 22, 185),
-            );
+            let (circle_fill, circle_stroke) = if texture.is_some() {
+                (
+                    Color32::from_rgba_unmultiplied(10, 14, 22, 185),
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 65)),
+                )
+            } else {
+                (
+                    if p.dark {
+                        p.surface_soft
+                    } else {
+                        Color32::from_rgba_unmultiplied(26, 36, 56, 200)
+                    },
+                    Stroke::new(
+                        1.0,
+                        if p.dark {
+                            p.border_strong
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 70)
+                        },
+                    ),
+                )
+            };
+            ui.painter()
+                .circle(center, 13.0, circle_fill, circle_stroke);
             let triangle = vec![
                 center + Vec2::new(-3.5, -6.0),
                 center + Vec2::new(-3.5, 6.0),
@@ -787,6 +806,55 @@ pub(super) fn photo_tile(
             ];
             ui.painter()
                 .add(egui::Shape::convex_polygon(triangle, p.amber, Stroke::NONE));
+
+            if width >= 84.0 {
+                let badge_text = entry
+                    .video
+                    .as_ref()
+                    .and_then(|v| v.duration_secs)
+                    .filter(|d| *d > 0.0)
+                    .map(crate::model::format_duration)
+                    .unwrap_or_else(|| {
+                        let ext = entry.ext.trim().to_ascii_uppercase();
+                        if ext.is_empty() {
+                            "VID".to_string()
+                        } else {
+                            ext
+                        }
+                    });
+                let pill_font = FontId::monospace(9.5);
+                let pill_fg = if texture.is_some() {
+                    Color32::from_rgb(236, 240, 248)
+                } else {
+                    p.muted
+                };
+                let galley = ui.painter().layout_no_wrap(badge_text, pill_font, pill_fg);
+                let pill_w =
+                    (galley.size().x + 10.0).clamp(28.0, (image_rect.width() - 10.0).max(28.0));
+                let pill_rect = Rect::from_min_size(
+                    egui::pos2(image_rect.left() + 5.0, image_rect.bottom() - 21.0),
+                    Vec2::new(pill_w, 16.0),
+                );
+                let pill_bg = if texture.is_some() {
+                    Color32::from_rgba_unmultiplied(12, 16, 24, 195)
+                } else {
+                    p.surface_soft
+                };
+                ui.painter().rect(
+                    pill_rect,
+                    5,
+                    pill_bg,
+                    Stroke::new(1.0, p.border),
+                    egui::StrokeKind::Inside,
+                );
+                let text_pos = egui::pos2(
+                    pill_rect.center().x - galley.size().x * 0.5,
+                    pill_rect.center().y - galley.size().y * 0.5,
+                );
+                ui.painter()
+                    .with_clip_rect(pill_rect.shrink2(Vec2::new(3.0, 0.0)))
+                    .galley(text_pos, galley, pill_fg);
+            }
         }
 
         // 左上多选复选框

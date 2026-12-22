@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::{ImageInfo, VideoInfo};
 
 const CACHE_VERSION: u32 = 1;
+const LENS_FALLBACK_SCHEMA: u8 = 2;
 const MAX_CACHE_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_RECORDS: usize = 50_000;
 const MAX_AGE_SECS: u64 = 90 * 24 * 60 * 60;
@@ -25,6 +26,8 @@ struct Record {
     size: u64,
     modified_ns: i64,
     used_at: u64,
+    #[serde(default)]
+    schema: u8,
     #[serde(default)]
     image: Option<ImageInfo>,
     #[serde(default)]
@@ -65,6 +68,15 @@ impl MetadataCache {
         if record.size != size || record.modified_ns != modified_ns {
             return None;
         }
+        if record.schema < LENS_FALLBACK_SCHEMA
+            && record.image.as_ref().is_some_and(|img| {
+                img.has_exif
+                    && img.lens.is_none()
+                    && crate::exif_io::make_has_makernote_lens_fallback(img.make.as_deref())
+            })
+        {
+            return None;
+        }
         record.used_at = unix_seconds();
         let info = CachedInfo {
             image: record.image.clone(),
@@ -95,6 +107,7 @@ impl MetadataCache {
             size,
             modified_ns,
             used_at: unix_seconds(),
+            schema: LENS_FALLBACK_SCHEMA,
             image,
             video,
         };
@@ -287,5 +300,73 @@ mod tests {
         cache.clear();
         assert!(!path.exists());
         assert!(cache.lookup(Path::new("/photos/a.jpg"), 1, 1).is_none());
+    }
+
+    #[test]
+    fn old_schema_panasonic_missing_lens_refreshes_while_other_brands_stay_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.json");
+        let pana = Path::new("/photos/PANA0366.JPG");
+        let sony = Path::new("/photos/DSC00001.JPG");
+        let json = serde_json::json!({
+            "version": 1,
+            "entries": {
+                path_key(pana): {
+                    "size": 100,
+                    "modified_ns": 10,
+                    "used_at": 1000,
+                    "image": {
+                        "has_exif": true,
+                        "make": "Panasonic",
+                        "model": "DC-S1",
+                        "lens": null,
+                        "orientation": 1
+                    },
+                    "video": null
+                },
+                path_key(sony): {
+                    "size": 200,
+                    "modified_ns": 20,
+                    "used_at": 1000,
+                    "image": {
+                        "has_exif": true,
+                        "make": "SONY",
+                        "model": "ILCE-7M4",
+                        "lens": null,
+                        "orientation": 1
+                    },
+                    "video": null
+                }
+            }
+        });
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let cache = MetadataCache::load(path);
+        assert!(
+            cache.lookup(pana, 100, 10).is_none(),
+            "旧 schema 且缺镜头的松下缓存应触发一次精准刷新"
+        );
+        assert!(
+            cache.lookup(sony, 200, 20).is_some(),
+            "其他品牌缓存不应被连坐失效"
+        );
+
+        cache.put(
+            pana,
+            100,
+            10,
+            Some(ImageInfo {
+                has_exif: true,
+                make: Some("Panasonic".to_string()),
+                model: Some("DC-S1".to_string()),
+                lens: None,
+                ..ImageInfo::default()
+            }),
+            None,
+        );
+        assert!(
+            cache.lookup(pana, 100, 10).is_some(),
+            "新 schema 回写后即便仍是手动头无镜头也应继续命中缓存"
+        );
     }
 }
