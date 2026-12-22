@@ -1055,6 +1055,7 @@ impl ExifStudioApp {
             ui.set_opacity(0.25 + 0.75 * anim_t);
             ui.add_space((1.0 - anim_t) * 6.0);
         }
+        let workspace_rect = ui.max_rect();
 
         // 顶部工作台导航栏（返回 + 组切换 + 候选图切换 + 缩放预设 + 清理操作，全员严格 28px 等高齐平）
         let top_bar_rect = widgets::card_compact(ui, |ui| {
@@ -1143,9 +1144,86 @@ impl ExifStudioApp {
             ui.min_rect()
         });
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
 
-        // 主体：左右双栏真高清对比画布 + 自动高亮胜出指标（精确扣除底部胶片带与卡片内 chrome，非最大化窗口也不裁剪缩略图）
+        // 先将底部胶片带（Filmstrip）停靠到工作区底边，精确占位防任何窗口尺寸/DPI 下被裁切
+        let filmstrip_rect = egui::Panel::bottom(Id::unique(("compare-filmstrip-dock", tab.id)))
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                widgets::card_compact(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(if i18n::is_en() {
+                                format!("All {item_count} photos in group")
+                            } else {
+                                format!("本组全部 {item_count} 张照片")
+                            })
+                            .size(11.5)
+                            .strong()
+                            .color(p.text),
+                        );
+                        let reason_text = i18n::translate_preferred_reason(&group.preferred_reason);
+                        ui.label(
+                            RichText::new(format!(
+                                "{}{}",
+                                i18n::tr("优选依据：", "Pick reason: "),
+                                reason_text
+                            ))
+                            .size(10.5)
+                            .color(p.coffee),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(i18n::tr(
+                                    "滚轮同步缩放 · 拖拽同步平移 · 点击留白/鼠标侧键/Alt+←/Esc 返回",
+                                    "Wheel sync zoom · Drag sync pan · Click margin / Back / Alt+← / Esc to return",
+                                ))
+                                .size(10.5)
+                                .color(p.coffee),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ScrollArea::horizontal()
+                        .id_salt(("compare-filmstrip", tab.id, cmp.group_index))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0;
+                                for (idx, item) in group.items.iter().enumerate() {
+                                    let is_base = idx == cmp.base_index;
+                                    let is_cand = idx == cmp.candidate_index;
+                                    let entry = tab.entry_by_path(&item.path);
+                                    let thumb_key =
+                                        entry.map(|e| entry_key(e, THUMB_LARGE_VARIANT));
+                                    let tex = thumb_key.and_then(|k| self.thumb_textures.get(&k));
+                                    if let (Some(e), Some(k)) = (entry, thumb_key)
+                                        && tex.is_none()
+                                        && can_thumbnail(e)
+                                        && !self.thumb_pending.contains(&k)
+                                        && !self.thumb_failed.contains(&k)
+                                    {
+                                        let orient =
+                                            e.image.as_ref().map(|i| i.orientation).unwrap_or(1);
+                                        thumb_requests.push((k, e.path.clone(), orient));
+                                    }
+                                    let resp =
+                                        filmstrip_thumb(ui, item, idx, tex, is_base, is_cand);
+                                    if resp.clicked() && !is_base {
+                                        cmp.candidate_index = idx;
+                                        cmp.reset_view();
+                                    }
+                                }
+                            });
+                        });
+                    ui.min_rect()
+                })
+            })
+            .inner;
+
+        // 主体：左右双栏真高清对比画布 + 自动高亮胜出指标（此时 ui.available_height() 已严格扣除顶栏与底栏胶片带）
         let img_h = compare_image_height(ui.available_height());
 
         let mut zoom = cmp.zoom;
@@ -1231,77 +1309,7 @@ impl ExifStudioApp {
         cmp.zoom = zoom;
         cmp.pan = pan;
 
-        ui.add_space(10.0);
-
-        // 底部胶片带（Filmstrip）：展示该组全部照片，点谁切谁，不用关窗口！
-        let filmstrip_rect = widgets::card_compact(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(if i18n::is_en() {
-                        format!("All {item_count} photos in group")
-                    } else {
-                        format!("本组全部 {item_count} 张照片")
-                    })
-                    .size(11.5)
-                    .strong()
-                    .color(p.text),
-                );
-                let reason_text = i18n::translate_preferred_reason(&group.preferred_reason);
-                ui.label(
-                    RichText::new(format!(
-                        "{}{}",
-                        i18n::tr("优选依据：", "Pick reason: "),
-                        reason_text
-                    ))
-                    .size(10.5)
-                    .color(p.coffee),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(i18n::tr(
-                            "滚轮同步缩放 · 拖拽同步平移 · 点击留白/鼠标侧键/Alt+←/Esc 返回",
-                            "Wheel sync zoom · Drag sync pan · Click margin / Back / Alt+← / Esc to return",
-                        ))
-                        .size(10.5)
-                        .color(p.coffee),
-                    );
-                });
-            });
-            ui.add_space(6.0);
-            ScrollArea::horizontal()
-                .id_salt(("compare-filmstrip", tab.id, cmp.group_index))
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0;
-                        for (idx, item) in group.items.iter().enumerate() {
-                            let is_base = idx == cmp.base_index;
-                            let is_cand = idx == cmp.candidate_index;
-                            let entry = tab.entry_by_path(&item.path);
-                            let thumb_key = entry.map(|e| entry_key(e, THUMB_LARGE_VARIANT));
-                            let tex = thumb_key.and_then(|k| self.thumb_textures.get(&k));
-                            if let (Some(e), Some(k)) = (entry, thumb_key)
-                                && tex.is_none()
-                                && can_thumbnail(e)
-                                && !self.thumb_pending.contains(&k)
-                                && !self.thumb_failed.contains(&k)
-                            {
-                                let orient = e.image.as_ref().map(|i| i.orientation).unwrap_or(1);
-                                thumb_requests.push((k, e.path.clone(), orient));
-                            }
-                            let resp = filmstrip_thumb(ui, item, idx, tex, is_base, is_cand);
-                            if resp.clicked() && !is_base {
-                                cmp.candidate_index = idx;
-                                cmp.reset_view();
-                            }
-                        }
-                    });
-                });
-            ui.min_rect()
-        });
-
         // 点击工作区边缘/卡片外空白处直接返回查重列表（不误触顶部栏、对比卡或底部胶片条）
-        let workspace_rect = ui.max_rect();
         if !go_back
             && !self.modal_open()
             && ui.ctx().input(|i| i.pointer.primary_clicked())
@@ -1417,10 +1425,9 @@ impl ExifStudioApp {
     }
 }
 
-fn compare_image_height(available_height: f32) -> f32 {
-    const FILMSTRIP_RESERVE: f32 = 128.0;
-    const PANE_CHROME: f32 = 142.0;
-    (available_height - FILMSTRIP_RESERVE - PANE_CHROME).clamp(120.0, 520.0)
+fn compare_image_height(middle_available_height: f32) -> f32 {
+    const PANE_CHROME: f32 = 178.0;
+    (middle_available_height - PANE_CHROME).clamp(110.0, 620.0)
 }
 
 pub(super) fn next_candidate_index(
@@ -2443,19 +2450,201 @@ mod tests {
     }
 
     #[test]
-    fn compare_image_height_leaves_room_for_filmstrip_on_compact_window() {
-        let avail_compact = 430.0;
-        let img_h = compare_image_height(avail_compact);
-        // 卡片上下 chrome(~142) + 间距(10) + 胶片带(~118) 必须完整落在可视高度内
-        let total = img_h + 142.0 + 10.0 + 118.0;
-        assert!(
-            total <= avail_compact + 0.5,
-            "紧凑窗口下对比画布+胶片带总高 ({total}) 不得超出可用高度 ({avail_compact})"
-        );
-        assert!(img_h >= 120.0);
+    fn compare_workspace_filmstrip_never_clips_in_real_layout() {
+        let base_item = mk_item("D:/root/a/PANA9273.JPG");
+        let cand_item = mk_item("D:/root/b/PANA9273.JPG");
+        let dummy_entry = MediaEntry {
+            path: PathBuf::from("D:/root/a/PANA9273.JPG"),
+            name: "PANA9273.JPG".to_string(),
+            ext: "jpg".to_string(),
+            kind: crate::model::MediaKind::Image,
+            size: 11_700_000,
+            modified: None,
+            image: Some(crate::model::ImageInfo {
+                make: Some("Panasonic".to_string()),
+                model: Some("DC-S1".to_string()),
+                taken_at: Some(
+                    chrono::NaiveDate::from_ymd_opt(2025, 6, 26)
+                        .unwrap()
+                        .and_hms_opt(13, 59, 0)
+                        .unwrap(),
+                ),
+                ..Default::default()
+            }),
+            video: None,
+            read_error: None,
+        };
+        let empty_hd = std::collections::HashMap::new();
+        let empty_set = HashSet::new();
 
-        let img_large = compare_image_height(900.0);
-        assert!(img_large <= 520.0);
-        assert!(img_large > img_h);
+        for (w, h) in [(1000.0_f32, 640.0_f32), (1366.0, 768.0), (1920.0, 1080.0)] {
+            let ctx = egui::Context::default();
+            widgets::apply_theme(&ctx, crate::settings::ThemeMode::Dark);
+            let mut central_rect = Rect::NOTHING;
+            let mut filmstrip_rect = Rect::NOTHING;
+            let mut thumb_rects = Vec::new();
+            let mut pane_rects = Vec::new();
+
+            for frame in 0..2 {
+                thumb_rects.clear();
+                pane_rects.clear();
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(w, h))),
+                    time: Some(frame as f64 * 0.016),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |root| {
+                    egui::Panel::top("t-top")
+                        .exact_size(52.0)
+                        .show(root, |_| {});
+                    egui::Panel::top("t-tab")
+                        .exact_size(38.0)
+                        .show(root, |_| {});
+                    egui::Panel::bottom("t-status")
+                        .exact_size(27.0)
+                        .show(root, |_| {});
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(Color32::TRANSPARENT)
+                                .inner_margin(egui::Margin::symmetric(18, 14)),
+                        )
+                        .show(root, |ui| {
+                            central_rect = ui.max_rect();
+                            widgets::card_compact(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    widgets::btn_secondary(ui, "← 返回列表");
+                                    widgets::pill(ui, "完全重复", Color32::GREEN);
+                                });
+                            });
+                            ui.add_space(8.0);
+                            filmstrip_rect = egui::Panel::bottom(Id::unique("test-filmstrip-dock"))
+                                .show_separator_line(false)
+                                .frame(egui::Frame::NONE)
+                                .show(ui, |ui| {
+                                    ui.add_space(6.0);
+                                    widgets::card_compact(ui, |ui| {
+                                        ui.label(RichText::new("本组全部 4 张照片").size(11.5));
+                                        ui.add_space(4.0);
+                                        ScrollArea::horizontal()
+                                            .id_salt("test-fs")
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 7.0;
+                                                    for idx in 0..4 {
+                                                        thumb_rects.push(
+                                                            filmstrip_thumb(
+                                                                ui,
+                                                                &base_item,
+                                                                idx,
+                                                                None,
+                                                                idx == 0,
+                                                                idx == 3,
+                                                            )
+                                                            .rect,
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                        ui.min_rect()
+                                    })
+                                })
+                                .inner;
+
+                            let img_h = compare_image_height(ui.available_height());
+                            let mut zoom = 1.0;
+                            let mut pan = Vec2::ZERO;
+                            let mut hd_req = Vec::new();
+                            let mut jump_to = None;
+                            let mut swap_base = false;
+                            let mut step_g = 0;
+                            let mut step_c = 0;
+                            ui.columns(2, |cols| {
+                                pane_rects.push(hd_compare_pane(
+                                    &mut cols[0],
+                                    ComparePaneSpec {
+                                        heading: "★ 保留基准（算法优选）",
+                                        accent: Color32::YELLOW,
+                                        item: &base_item,
+                                        peer: &cand_item,
+                                        entry: Some(&dummy_entry),
+                                        img_h,
+                                        compare_max_px: 1600,
+                                        compare_variant: 1,
+                                        allow_set_base: false,
+                                        footer_nav: Some(PaneFooterNav::Group {
+                                            pos: 0,
+                                            total: 10,
+                                        }),
+                                    },
+                                    &empty_hd,
+                                    &empty_set,
+                                    &empty_set,
+                                    &empty_hd,
+                                    &mut zoom,
+                                    &mut pan,
+                                    &mut hd_req,
+                                    &mut jump_to,
+                                    &mut swap_base,
+                                    &mut step_g,
+                                    &mut step_c,
+                                ));
+                                pane_rects.push(hd_compare_pane(
+                                    &mut cols[1],
+                                    ComparePaneSpec {
+                                        heading: "对比候选（字节完全一致）",
+                                        accent: Color32::LIGHT_BLUE,
+                                        item: &cand_item,
+                                        peer: &base_item,
+                                        entry: Some(&dummy_entry),
+                                        img_h,
+                                        compare_max_px: 1600,
+                                        compare_variant: 1,
+                                        allow_set_base: true,
+                                        footer_nav: Some(PaneFooterNav::Candidate {
+                                            index: 1,
+                                            total: 4,
+                                        }),
+                                    },
+                                    &empty_hd,
+                                    &empty_set,
+                                    &empty_set,
+                                    &empty_hd,
+                                    &mut zoom,
+                                    &mut pan,
+                                    &mut hd_req,
+                                    &mut jump_to,
+                                    &mut swap_base,
+                                    &mut step_g,
+                                    &mut step_c,
+                                ));
+                            });
+                        });
+                });
+                out.textures_delta.clear();
+            }
+
+            assert!(
+                filmstrip_rect.bottom() <= central_rect.bottom() + 0.5,
+                "[{w}x{h}] 胶片带底边 ({:?}) 超出中心区底边 ({:?})",
+                filmstrip_rect.bottom(),
+                central_rect.bottom()
+            );
+            for (idx, tr) in thumb_rects.iter().enumerate() {
+                assert!(
+                    tr.bottom() <= central_rect.bottom() + 0.5,
+                    "[{w}x{h}] 胶片带缩略图 #{idx} ({tr:?}) 被裁出中心区 ({central_rect:?})"
+                );
+            }
+            for (idx, pr) in pane_rects.iter().enumerate() {
+                assert!(
+                    pr.bottom() <= filmstrip_rect.top() + 0.5,
+                    "[{w}x{h}] 对比卡片 #{idx} 底边 ({}) 压到胶片带顶边 ({})",
+                    pr.bottom(),
+                    filmstrip_rect.top()
+                );
+            }
+        }
     }
 }
