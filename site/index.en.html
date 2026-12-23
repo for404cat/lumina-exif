@@ -49,9 +49,9 @@
       <div class="wrap">
         <div class="hero-top">
           <div>
-            <p class="meta-line">RUST · EGUI · <strong>v0.3.0</strong> · WINDOWS / LINUX / MACOS</p>
+            <p class="meta-line">RUST · EGUI · <strong>v0.4.0</strong> · WINDOWS / LINUX / MACOS</p>
             <h1>A folder-first photo &amp; video<br>metadata workbench in Rust.</h1>
-            <p class="lead">Lumina EXIF ships as a single ~22 MB native binary with live bilingual UI and a 4-pane Settings Center—no Electron, no catalog import, and zero telemetry. Point it at a local drive or SMB share to batch edit EXIF across CPU threads, export custom-logo EXIF frames with crop-resilient watermarks, explore GPS footprints on open maps, cull bursts in 1600 px HD, and plug in local or cloud AI via <code>lumina-plugin/1</code>.</p>
+            <p class="lead">Lumina EXIF ships as a single ~22 MB native binary with live bilingual UI and a 4-pane Settings Center—no Electron, no catalog import, and zero telemetry. Point it at a local drive or SMB share to batch edit EXIF &amp; Panasonic/Canon MakerNote lenses, export EXIF frames with 15 original SDF emblems &amp; crop-resilient watermarks, explore GPS footprints on open maps, cull bursts in 1600 px HD, and plug in local or cloud AI via <code>lumina-plugin/1</code>.</p>
             <div class="hero-actions">
               <a class="btn primary" href="https://github.com/for404cat/lumina-exif/releases" target="_blank" rel="noreferrer">Download Releases</a>
               <a class="btn" href="https://github.com/for404cat/lumina-exif" target="_blank" rel="noreferrer">Source on GitHub</a>
@@ -60,7 +60,7 @@
           </div>
           <dl class="spec-box" aria-label="Key specs">
             <div class="spec-row"><dt>SMB benchmark</dt><dd>39,496 files / 37.1s</dd></div>
-            <div class="spec-row"><dt>Binary size</dt><dd>~20 MB (Windows)</dd></div>
+            <div class="spec-row"><dt>Binary size</dt><dd>~22 MB (Windows)</dd></div>
             <div class="spec-row"><dt>Database / cloud</dt><dd>None · zero uploads</dd></div>
             <div class="spec-row"><dt>License</dt><dd>MIT License</dd></div>
           </dl>
@@ -71,42 +71,51 @@
             <div class="tabs" role="tablist" aria-label="Switch app view">
               <button class="tab-btn" type="button" role="tab" aria-selected="true" data-shot-tab="dark"><span>01</span>Browse · Dark</button>
               <button class="tab-btn" type="button" role="tab" aria-selected="false" data-shot-tab="light"><span>02</span>Browse · Light</button>
-              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-shot-tab="stats"><span>03</span>Statistics</button>
-              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-shot-tab="duplicates"><span>04</span>Duplicates</button>
+              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-shot-tab="studio"><span>03</span>Frames &amp; Marks</button>
+              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-shot-tab="stats"><span>04</span>Statistics</button>
+              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-shot-tab="duplicates"><span>05</span>Duplicates</button>
             </div>
             <a class="raw-link" data-shot-raw href="assets/en/browse.webp" target="_blank" rel="noreferrer">Open full size ↗</a>
           </div>
 
           <div class="showcase-stage">
             <figure class="shot-panel" data-shot-panel="dark" data-shot-href="assets/en/browse.webp">
-              <img src="assets/en/browse.webp" width="1800" height="1221" alt="Lumina EXIF dark theme browse view">
+              <img src="assets/en/browse.webp" width="1800" height="1210" alt="Lumina EXIF dark theme browse view">
               <figcaption class="shot-caption">
-                <div><strong>Night Dew dark browse view</strong>Virtualized thumbnail grid and draggable timeline on the left; live preview, EXIF summary, and batch template tools on the right.</div>
-                <span class="dim">Windows · 1800×1221</span>
+                <div><strong>Night Dew dark browse view</strong>Virtualized thumbnail grid and draggable timeline on the left; live preview, EXIF summary (incl. Panasonic/Canon MakerNote lenses), and frame shortcuts on the right.</div>
+                <span class="dim">Windows · 1800×1210</span>
               </figcaption>
             </figure>
 
             <figure class="shot-panel" data-shot-panel="light" data-shot-href="assets/en/browse-light.webp" hidden>
-              <img src="assets/en/browse-light.webp" width="1800" height="1221" loading="lazy" alt="Lumina EXIF light theme browse view">
+              <img src="assets/en/browse-light.webp" width="1800" height="1210" loading="lazy" alt="Lumina EXIF light theme browse view">
               <figcaption class="shot-caption">
-                <div><strong>Morning Dew light theme</strong>One-click light/dark toggle in the top bar with a soft gallery gray preview well.</div>
-                <span class="dim">Windows · 1800×1221</span>
+                <div><strong>Morning Dew light theme</strong>One-click light/dark toggle with unified CJK+Latin typography, GPU rounded thumbnails, and a soft gallery gray preview well.</div>
+                <span class="dim">Windows · 1800×1210</span>
+              </figcaption>
+            </figure>
+
+            <figure class="shot-panel" data-shot-panel="studio" data-shot-href="assets/en/studio.webp" hidden>
+              <img src="assets/en/studio.webp" width="1800" height="1210" loading="lazy" alt="Lumina EXIF Frames and Marks studio">
+              <figcaption class="shot-caption">
+                <div><strong>Frames &amp; Marks Studio</strong>Dedicated top-bar workspace with 4 frame presets, 15 original SDF emblems, custom/private logo override, live preview, and batch export.</div>
+                <span class="dim">Windows · 1800×1210</span>
               </figcaption>
             </figure>
 
             <figure class="shot-panel" data-shot-panel="stats" data-shot-href="assets/en/stats.webp" hidden>
-              <img src="assets/en/stats.webp" width="1800" height="1126" loading="lazy" alt="Lumina EXIF statistics dashboard">
+              <img src="assets/en/stats.webp" width="1800" height="1210" loading="lazy" alt="Lumina EXIF statistics dashboard">
               <figcaption class="shot-caption">
-                <div><strong>Statistics &amp; GPS footprint map</strong>Live year, month, gear, and exposure analytics paired with an interactive open-map footprint view (auto-fit bounds, click-to-locate clusters) and CSV / JSON export.</div>
-                <span class="dim">Windows · 1800×1126</span>
+                <div><strong>Statistics &amp; GPS footprint map</strong>Double-click year/month bars for filtered sessions, hover for previews, auto-pack sparse folders into the shortest column, and explore open-map footprints.</div>
+                <span class="dim">Windows · 1800×1210</span>
               </figcaption>
             </figure>
 
             <figure class="shot-panel" data-shot-panel="duplicates" data-shot-href="assets/en/duplicates.webp" hidden>
-              <img src="assets/en/duplicates.webp" width="1800" height="1126" loading="lazy" alt="Lumina EXIF duplicate detection view">
+              <img src="assets/en/duplicates.webp" width="1800" height="1210" loading="lazy" alt="Lumina EXIF duplicate detection view">
               <figcaption class="shot-caption">
-                <div><strong>v2 duplicate detection &amp; quality picks</strong>Separates byte-exact duplicates from near-duplicate bursts, marks the sharpest frame, and opens a 1600 px synchronized side-by-side compare view.</div>
-                <span class="dim">Windows · 1800×1126</span>
+                <div><strong>v2 duplicate detection &amp; quality picks</strong>Same-folder vs. cross-folder scope pills, waterfall infinite scroll &amp; smooth back-to-top, right-click locate, and docked 1600 px HD compare.</div>
+                <span class="dim">Windows · 1800×1210</span>
               </figcaption>
             </figure>
           </div>
@@ -129,23 +138,23 @@
           </article>
           <article class="feature-item">
             <div class="feature-num">02 / BATCH EXIF</div>
-            <h3>Multi-threaded batch EXIF &amp; privacy scrub</h3>
-            <p>Parallel EXIF writes via Rust <code>std::thread::scope</code> (4–8× faster), <code>±d/h/m/s</code> timestamp shifting, template extraction, one-click full privacy scrub, and <code>.bak</code> backups enabled by default.</p>
+            <h3>Parallel batch EXIF &amp; MakerNote lenses</h3>
+            <p>Multi-threaded writes via <code>std::thread::scope</code> (4–8× faster), Panasonic/Canon <code>MakerNote</code> lens fallback with targeted cache refresh, time shift, privacy scrub &amp; <code>.bak</code> backups.</p>
           </article>
           <article class="feature-item">
             <div class="feature-num">03 / OPEN MAP &amp; FOOTPRINTS</div>
-            <h3>Keyless map picker &amp; GPS footprints</h3>
-            <p>Embedded and full-screen 5-style open map picker with Nominatim search; Statistics now renders an interactive GPS footprint map with auto-fit framing and bidirectional click-to-locate clusters.</p>
+            <h3>Keyless map, footprints &amp; masonry stats</h3>
+            <p>5-style keyless open map picker &amp; footprints with click/1.5 s-dwell wheel guards; double-click year/month sessions, floating previews, and shortest-column auto-packing.</p>
           </article>
           <article class="feature-item">
             <div class="feature-num">04 / DEDUPE &amp; AUTO-CULL</div>
-            <h3>v2 dedupe, auto-cull &amp; 1600 px HD compare</h3>
-            <p>SHA-256 + 32×32 DCT pHash + H+V dHash + 4×4 YCbCr color grid + 5-ROI sharpness. Zero-dependency basic auto-cull marks Pick/Maybe/Reject locally; double-click opens synchronized 1600 px side-by-side compare.</p>
+            <h3>v2 dedupe, SMB prefetch &amp; 1600 px compare</h3>
+            <p>Single-read hashing, 3-worker SMB prefetch &amp; 192 MB budget; same-folder/cross-folder pills, waterfall infinite scroll, smooth back-to-top <code>↑</code>, and docked 1600 px HD compare.</p>
           </article>
           <article class="feature-item">
             <div class="feature-num">05 / EXIF FRAMES &amp; WATERMARK</div>
-            <h3>EXIF frames &amp; v2 crop-resilient watermarks</h3>
-            <p>4 frame presets + 9 original SDF brand emblems + one-click custom/private logo override, <code>Original/4K/2560px</code> sizing, and dual watermarks (Light JPEG fingerprint or 64×64 tiled LSB 3-channel PNG).</p>
+            <h3>Frames Studio, 15 emblems &amp; v2 watermark</h3>
+            <p>Dedicated Frames &amp; Marks tab with 4 presets, <strong>15 original SDF emblems</strong> (incl. DJI/Apple/HUAWEI/Insta360), custom/private logo override, seamless <code>BlurCard</code> shadow &amp; dual watermarks.</p>
           </article>
           <article class="feature-item">
             <div class="feature-num">06 / PLUGIN API &amp; SAFETY</div>
@@ -188,16 +197,28 @@
         </div>
         <div class="shot-grid">
           <figure class="shot-card">
-            <a href="assets/en/stats.webp" target="_blank" rel="noreferrer" aria-label="Open full-size statistics screenshot">
-              <img src="assets/en/stats.webp" width="1800" height="1126" loading="lazy" alt="Lumina EXIF statistics view">
+            <a href="assets/en/studio.webp" target="_blank" rel="noreferrer" aria-label="Open full-size Frames &amp; Marks screenshot">
+              <img src="assets/en/studio.webp" width="1800" height="1210" loading="lazy" alt="Lumina EXIF Frames and Marks studio">
             </a>
-            <figcaption><strong>Statistics</strong><span>years · months · cameras · CSV/JSON</span></figcaption>
+            <figcaption><strong>Frames &amp; Marks</strong><span>4 presets · 15 emblems · dual marks</span></figcaption>
+          </figure>
+          <figure class="shot-card">
+            <a href="assets/en/stats.webp" target="_blank" rel="noreferrer" aria-label="Open full-size statistics screenshot">
+              <img src="assets/en/stats.webp" width="1800" height="1210" loading="lazy" alt="Lumina EXIF statistics view">
+            </a>
+            <figcaption><strong>Statistics</strong><span>masonry · date sessions · CSV/JSON</span></figcaption>
           </figure>
           <figure class="shot-card">
             <a href="assets/en/duplicates.webp" target="_blank" rel="noreferrer" aria-label="Open full-size duplicates screenshot">
-              <img src="assets/en/duplicates.webp" width="1800" height="1126" loading="lazy" alt="Lumina EXIF duplicates view">
+              <img src="assets/en/duplicates.webp" width="1800" height="1210" loading="lazy" alt="Lumina EXIF duplicates view">
             </a>
-            <figcaption><strong>v2 Duplicates</strong><span>4 presets · 1600 px HD compare</span></figcaption>
+            <figcaption><strong>v2 Duplicates</strong><span>scope pills · docked compare</span></figcaption>
+          </figure>
+          <figure class="shot-card">
+            <a href="assets/en/browse-light.webp" target="_blank" rel="noreferrer" aria-label="Open full-size light browse screenshot">
+              <img src="assets/en/browse-light.webp" width="1800" height="1210" loading="lazy" alt="Lumina EXIF Morning Dew light browse view">
+            </a>
+            <figcaption><strong>Morning Dew Browse</strong><span>unified font · rounded thumbs</span></figcaption>
           </figure>
         </div>
       </div>
@@ -221,7 +242,8 @@
 <span class="cmd">cd</span> lumina-exif
 <span class="cmd">cargo run</span> --release -- "D:\Photos"
 
-<span class="comment"># Open directly in stats, duplicates, light theme, or English UI (--vulkan on Windows)</span>
+<span class="comment"># Open directly in Frames Studio, stats, duplicates, light theme, or English UI (--vulkan on Windows)</span>
+<span class="cmd">cargo run</span> --release -- "D:\Photos" --studio
 <span class="cmd">cargo run</span> --release -- "D:\Photos" --stats
 <span class="cmd">cargo run</span> --release -- "D:\Photos" --duplicates
 <span class="cmd">cargo run</span> --release -- "D:\Photos" --light --en
@@ -274,7 +296,7 @@
 
   <footer class="site-footer">
     <div class="wrap footer-inner">
-      <span>Lumina EXIF · v0.3.0 · MIT License</span>
+      <span>Lumina EXIF · v0.4.0 · MIT License</span>
       <div class="footer-links">
         <a href="https://github.com/for404cat/lumina-exif" target="_blank" rel="noreferrer">GitHub</a>
         <a href="https://github.com/for404cat/lumina-exif/releases" target="_blank" rel="noreferrer">Releases</a>

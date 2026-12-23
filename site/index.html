@@ -49,9 +49,9 @@
       <div class="wrap">
         <div class="hero-top">
           <div>
-            <p class="meta-line">RUST · EGUI · <strong>v0.3.0</strong> · WINDOWS / LINUX / MACOS</p>
+            <p class="meta-line">RUST · EGUI · <strong>v0.4.0</strong> · WINDOWS / LINUX / MACOS</p>
             <h1>打开文件夹就能用的<br>照片与视频元数据工作台。</h1>
-            <p class="lead">Lumina EXIF（白露影像台）是一个本地原生桌面工具，单个约 22 MB 可执行文件，内置中英双语与分类设置中心。直接挂载本地目录或 NAS/SMB 共享，批量改 EXIF、生成自定义商标 EXIF 画框与 v2 抗裁剪隐写水印、在开源地图浏览摄影足迹、连拍查重自动选片并通过双向插件 API 外接本地/云端 AI，不导入数据库，不走 WebView，零遥测。</p>
+            <p class="lead">Lumina EXIF（白露影像台）是一个本地原生桌面工具，单个约 22 MB 可执行文件，内置中英双语与分类设置中心。直接挂载本地目录或 NAS/SMB 共享，批量改 EXIF 与松下/佳能 MakerNote 镜头名、在顶层「个性水印 / 画框」工作台生成 15 套原创徽章 EXIF 画框与 v2 抗裁剪隐写水印、在开源地图浏览摄影足迹、连拍查重自动选片并通过双向插件 API 外接本地/云端 AI，不导入数据库，不走 WebView，零遥测。</p>
             <div class="hero-actions">
               <a class="btn primary" href="https://github.com/for404cat/lumina-exif/releases" target="_blank" rel="noreferrer">下载预编译包</a>
               <a class="btn" href="https://github.com/for404cat/lumina-exif" target="_blank" rel="noreferrer">查看源码</a>
@@ -60,7 +60,7 @@
           </div>
           <dl class="spec-box" aria-label="关键参数">
             <div class="spec-row"><dt>实测 SMB 扫描</dt><dd>39,496 文件 / 37.1s</dd></div>
-            <div class="spec-row"><dt>单文件体积</dt><dd>~20 MB (Windows)</dd></div>
+            <div class="spec-row"><dt>单文件体积</dt><dd>~22 MB (Windows)</dd></div>
             <div class="spec-row"><dt>数据库 / 云端</dt><dd>无导入 · 零上传</dd></div>
             <div class="spec-row"><dt>开源协议</dt><dd>MIT License</dd></div>
           </dl>
@@ -71,42 +71,51 @@
             <div class="tabs" role="tablist" aria-label="切换软件视图">
               <button class="tab-btn" type="button" role="tab" aria-selected="true" data-shot-tab="dark"><span>01</span>浏览 · 夜露深色</button>
               <button class="tab-btn" type="button" role="tab" aria-selected="false" data-shot-tab="light"><span>02</span>浏览 · 晨露浅色</button>
-              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-shot-tab="stats"><span>03</span>影像统计</button>
-              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-shot-tab="duplicates"><span>04</span>查重与优选</button>
+              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-shot-tab="studio"><span>03</span>个性水印 / 画框</button>
+              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-shot-tab="stats"><span>04</span>影像统计</button>
+              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-shot-tab="duplicates"><span>05</span>查重与优选</button>
             </div>
             <a class="raw-link" data-shot-raw href="assets/browse.webp" target="_blank" rel="noreferrer">查看原图 ↗</a>
           </div>
 
           <div class="showcase-stage">
             <figure class="shot-panel" data-shot-panel="dark" data-shot-href="assets/browse.webp">
-              <img src="assets/browse.webp" width="1800" height="1221" alt="Lumina EXIF 夜露深色浏览界面">
+              <img src="assets/browse.webp" width="1800" height="1210" alt="Lumina EXIF 夜露深色浏览界面">
               <figcaption class="shot-caption">
-                <div><strong>夜露深色浏览视图</strong>左侧虚拟滚动网格与可拖动时间轴，右侧实时预览、EXIF 摘要和批量模板入口。</div>
-                <span class="dim">Windows · 1800×1221</span>
+                <div><strong>夜露深色浏览视图</strong>左侧虚拟滚动网格与可拖动时间轴，右侧实时预览、EXIF 摘要（含松下/佳能 MakerNote 镜头）与画框快捷入口。</div>
+                <span class="dim">Windows · 1800×1210</span>
               </figcaption>
             </figure>
 
             <figure class="shot-panel" data-shot-panel="light" data-shot-href="assets/browse-light.webp" hidden>
-              <img src="assets/browse-light.webp" width="1800" height="1221" loading="lazy" alt="Lumina EXIF 晨露浅色浏览界面">
+              <img src="assets/browse-light.webp" width="1800" height="1210" loading="lazy" alt="Lumina EXIF 晨露浅色浏览界面">
               <figcaption class="shot-caption">
-                <div><strong>晨露浅色主题</strong>顶栏一键在夜露深色与晨露浅色之间切换，柔灰预览底槽避免白底刺眼。</div>
-                <span class="dim">Windows · 1800×1221</span>
+                <div><strong>晨露浅色主题</strong>顶栏一键在夜露深色与晨露浅色之间切换，柔灰预览底槽避免白底刺眼，统一中英字体与 GPU 圆角缩略图。</div>
+                <span class="dim">Windows · 1800×1210</span>
+              </figcaption>
+            </figure>
+
+            <figure class="shot-panel" data-shot-panel="studio" data-shot-href="assets/studio.webp" hidden>
+              <img src="assets/studio.webp" width="1800" height="1210" loading="lazy" alt="Lumina EXIF 个性水印与画框工作台">
+              <figcaption class="shot-caption">
+                <div><strong>个性水印 / 画框工作台</strong>独立顶栏工坊，4 套画框风格 + 15 套原创 SDF 品牌徽章 + 自定义/私有商标覆盖，实时预览并支持批量导出。</div>
+                <span class="dim">Windows · 1800×1210</span>
               </figcaption>
             </figure>
 
             <figure class="shot-panel" data-shot-panel="stats" data-shot-href="assets/stats.webp" hidden>
-              <img src="assets/stats.webp" width="1800" height="1126" loading="lazy" alt="Lumina EXIF 影像统计仪表盘">
+              <img src="assets/stats.webp" width="1800" height="1210" loading="lazy" alt="Lumina EXIF 影像统计仪表盘">
               <figcaption class="shot-caption">
-                <div><strong>影像统计与摄影足迹地图</strong>实时聚合年份、月度、器材与曝光分布，地理位置分布直接接入开源互动足迹地图，支持自动框选、双向点击定位与 CSV / JSON 导出。</div>
-                <span class="dim">Windows · 1800×1126</span>
+                <div><strong>影像统计与摄影足迹地图</strong>年份/月度双击开新会话、悬停浮出代表图，小文件夹自动最短列归位补齐；下方接入开源互动足迹地图。</div>
+                <span class="dim">Windows · 1800×1210</span>
               </figcaption>
             </figure>
 
             <figure class="shot-panel" data-shot-panel="duplicates" data-shot-href="assets/duplicates.webp" hidden>
-              <img src="assets/duplicates.webp" width="1800" height="1126" loading="lazy" alt="Lumina EXIF 查重与画质优选界面">
+              <img src="assets/duplicates.webp" width="1800" height="1210" loading="lazy" alt="Lumina EXIF 查重与画质优选界面">
               <figcaption class="shot-caption">
-                <div><strong>v2 视觉查重与优选</strong>区分完全重复与连拍相似组，按锐度/分辨率自动标出优选，双击进入 1600px 双栏同步缩放对比。</div>
-                <span class="dim">Windows · 1800×1126</span>
+                <div><strong>v2 视觉查重与优选</strong>区分同目录与异地重复，支持瀑布流无限加载/平滑回顶、分页跳转、右键定位浏览及 1600px 停靠式高清对比。</div>
+                <span class="dim">Windows · 1800×1210</span>
               </figcaption>
             </figure>
           </div>
@@ -129,23 +138,23 @@
           </article>
           <article class="feature-item">
             <div class="feature-num">02 / BATCH EXIF</div>
-            <h3>多线程批量编辑与隐私脱敏</h3>
-            <p>Rust <code>std::thread::scope</code> 并发写入 EXIF（提速 4–8×），支持 <code>±天/时/分/秒</code> 拍摄时间偏移、模板提取、一键全量隐私脱敏，写入前默认生成 <code>.bak</code> 备份。</p>
+            <h3>多线程批量编辑与 MakerNote 镜头</h3>
+            <p>Rust <code>std::thread::scope</code> 并发写入（4–8× 提速），自动解析松下/佳能 <code>MakerNote</code> 镜头名并定向刷新旧缓存；支持时间偏移、一键脱敏与 <code>.bak</code> 备份。</p>
           </article>
           <article class="feature-item">
             <div class="feature-num">03 / OPEN MAP &amp; FOOTPRINTS</div>
-            <h3>开源地图选点与互动摄影足迹</h3>
-            <p>单图与批量 GPS 编辑内置 5 样式免 Key 开源地图与 Nominatim 地名检索；统计页直接接入互动摄影足迹地图，自动框选全部坐标并与右侧聚点列表双向定位。</p>
+            <h3>开源地图选点、足迹与智能统计</h3>
+            <p>5 样式免 Key 开源地图选点与足迹地图（点击/停留 1.5s 解锁滚轮）；年份/月份双击开新会话、悬停预览，小文件夹自动按最短列归位补齐。</p>
           </article>
           <article class="feature-item">
             <div class="feature-num">04 / DEDUPE &amp; AUTO-CULL</div>
-            <h3>v2 查重、基础自动选片与 1600px 对比</h3>
-            <p>SHA-256 + 32×32 DCT pHash + 双轴 dHash + YCbCr 色彩网格 + 5-ROI 锐度；零依赖基础自动选片标记推荐/待定/废片，双击切入 1600px 同步缩放双栏对比台。</p>
+            <h3>v2 查重、SMB 预取与 1600px 对比</h3>
+            <p>单次读+3 线程 SMB 预取+192 MB 内存闸门；区分同目录/异地重复，瀑布流无限加载与平滑回顶 <code>↑</code>，右键定位浏览并停靠式 1600px 对比。</p>
           </article>
           <article class="feature-item">
             <div class="feature-num">05 / EXIF FRAMES &amp; WATERMARK</div>
-            <h3>EXIF 画框水印与 v2 抗裁剪/二创隐写</h3>
-            <p>4 套画框预设 + 9 套原创 SDF 徽章 + 一键自定义商标/仅用私有 Logo，支持 <code>原图/4K/2560px</code> 与明暗双水印（轻量 JPEG 指纹或 64×64 平铺 LSB 无损 3 通道 PNG）。</p>
+            <h3>画框工坊、15 套徽章与 v2 隐写</h3>
+            <p>独立「个性水印 / 画框」工作台 + 4 套画框 + <strong>15 套原创 SDF 徽章</strong>（含 DJI/Apple/华为/Insta360）+ 自定义/私有商标，支持明暗双水印与无缝 <code>BlurCard</code> 阴影。</p>
           </article>
           <article class="feature-item">
             <div class="feature-num">06 / PLUGIN API &amp; SAFETY</div>
@@ -188,16 +197,28 @@
         </div>
         <div class="shot-grid">
           <figure class="shot-card">
-            <a href="assets/stats.webp" target="_blank" rel="noreferrer" aria-label="查看统计界面原图">
-              <img src="assets/stats.webp" width="1800" height="1126" loading="lazy" alt="Lumina EXIF 统计视图">
+            <a href="assets/studio.webp" target="_blank" rel="noreferrer" aria-label="查看个性水印/画框工作台原图">
+              <img src="assets/studio.webp" width="1800" height="1210" loading="lazy" alt="Lumina EXIF 个性水印与画框工作台">
             </a>
-            <figcaption><strong>影像统计</strong><span>年份 · 月度 · 相机 · CSV/JSON</span></figcaption>
+            <figcaption><strong>个性水印 / 画框</strong><span>4 套风格 · 15 套徽章 · 双水印</span></figcaption>
+          </figure>
+          <figure class="shot-card">
+            <a href="assets/stats.webp" target="_blank" rel="noreferrer" aria-label="查看统计界面原图">
+              <img src="assets/stats.webp" width="1800" height="1210" loading="lazy" alt="Lumina EXIF 统计视图">
+            </a>
+            <figcaption><strong>影像统计</strong><span>自动归位 · 日期会话 · CSV/JSON</span></figcaption>
           </figure>
           <figure class="shot-card">
             <a href="assets/duplicates.webp" target="_blank" rel="noreferrer" aria-label="查看查重界面原图">
-              <img src="assets/duplicates.webp" width="1800" height="1126" loading="lazy" alt="Lumina EXIF 查重视图">
+              <img src="assets/duplicates.webp" width="1800" height="1210" loading="lazy" alt="Lumina EXIF 查重视图">
             </a>
-            <figcaption><strong>v2 查重与优选</strong><span>严格度切换 · 高清对比</span></figcaption>
+            <figcaption><strong>v2 查重与优选</strong><span>同目录/异地标签 · 停靠对比</span></figcaption>
+          </figure>
+          <figure class="shot-card">
+            <a href="assets/browse-light.webp" target="_blank" rel="noreferrer" aria-label="查看晨露浅色浏览界面原图">
+              <img src="assets/browse-light.webp" width="1800" height="1210" loading="lazy" alt="Lumina EXIF 晨露浅色浏览界面">
+            </a>
+            <figcaption><strong>晨露浅色浏览</strong><span>统一字体 · GPU 圆角 · 批量模板</span></figcaption>
           </figure>
         </div>
       </div>
@@ -221,7 +242,8 @@
 <span class="cmd">cd</span> lumina-exif
 <span class="cmd">cargo run</span> --release -- "D:\Photos"
 
-<span class="comment"># 直接打开统计 / 查重视图，或临时指定浅色主题 / 英文界面（Windows 支持 --vulkan）</span>
+<span class="comment"># 直接打开画框工坊 / 统计 / 查重视图，或临时指定浅色主题 / 英文界面（Windows 支持 --vulkan）</span>
+<span class="cmd">cargo run</span> --release -- "D:\Photos" --studio
 <span class="cmd">cargo run</span> --release -- "D:\Photos" --stats
 <span class="cmd">cargo run</span> --release -- "D:\Photos" --duplicates
 <span class="cmd">cargo run</span> --release -- "D:\Photos" --light --en
@@ -274,7 +296,7 @@
 
   <footer class="site-footer">
     <div class="wrap footer-inner">
-      <span>Lumina EXIF（白露影像台）· v0.3.0 · MIT License</span>
+      <span>Lumina EXIF（白露影像台）· v0.4.0 · MIT License</span>
       <div class="footer-links">
         <a href="https://github.com/for404cat/lumina-exif" target="_blank" rel="noreferrer">GitHub</a>
         <a href="https://github.com/for404cat/lumina-exif/releases" target="_blank" rel="noreferrer">Releases</a>

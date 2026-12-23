@@ -27,22 +27,22 @@ Module responsibilities:
 | Module | Responsibility |
 | --- | --- |
 | `main.rs` | CLI arguments, window, wgpu backend setup (Windows defaults to DX12 + LowPower; `--vulkan` opt-in) |
-| `app/` | modular UI coordinator (`mod.rs`, `tab.rs`, `shell.rs`, `browse.rs`, `detail.rs`, `lightbox.rs`, `stats.rs`, `duplicates.rs`, `settings.rs`, `dialogs.rs`, `helpers.rs`) |
+| `app/` | modular UI coordinator (`mod.rs`, `tab.rs`, `shell.rs`, `browse.rs`, `studio.rs`, `detail.rs`, `lightbox.rs`, `stats.rs`, `duplicates.rs`, `settings.rs`, `dialogs.rs`, `helpers.rs`) |
 | `map_picker.rs` | keyless open/Esri tile engine, golden-dark LUT, disk cache, Nominatim search, map picker and footprint map UI |
-| `frame_watermark.rs` | EXIF frame watermark (4 styles, 9 original SDF badges, custom/private logos, resolution tiers & dual watermark) |
+| `frame_watermark.rs` | EXIF frame watermark (4 styles, 15 original SDF badges, custom/private logos, resolution tiers & dual watermark) |
 | `annotations.rs` | thread-safe non-destructive cull/plugin annotation store (serialized saves + revision check) |
 | `i18n.rs` | live English / Simplified Chinese localization |
 | `model.rs` | `MediaEntry`, `ImageInfo`, `VideoInfo`, format lists and formatting |
 | `scan.rs` | streaming discovery, parallel metadata reads, scan messages |
 | `details.rs` | detail thread for full EXIF and editable fields |
-| `exif_io.rs` | EXIF reading, grouping, embedded thumbnails, validation and writing |
+| `exif_io.rs` | EXIF reading (with Panasonic/Canon MakerNote lens fallback), grouping, embedded thumbnails, validation and writing |
 | `video.rs` | read-only MP4/MOV-family container parser |
-| `video_poster.rs` | video posters: Windows Shell, macOS Quick Look, Linux ffmpeg |
-| `vision.rs` | SHA-256, 32×32 pHash, 128-bit H+V dHash, YCbCr color grid, full-res ROI sharpness, basic auto-cull and live reclustering |
+| `video_poster.rs` | video posters: Windows Shell, macOS Quick Look, ffmpeg (with `-ss 0` retry & no-window mode) |
+| `vision.rs` | SHA-256, 32×32 pHash, 128-bit H+V dHash, YCbCr color grid, full-res ROI sharpness, SMB prefetch/192 MB budget & live reclustering |
 | `watermark.rs` | v2 64×64 tiled LSB watermark, optimized 3-channel PNG output, 20-anchor color-invariant visual index and remix matching |
 | `stats.rs` | media analytics and GPS footprint cluster aggregation |
 | `cache.rs` | thumbnail disk cache, size limit and LRU |
-| `metacache.rs` | file metadata JSON cache |
+| `metacache.rs` | file metadata JSON cache (with targeted `schema` refresh) |
 | `catalog.rs` | persistent ratings |
 | `settings.rs` | persisted categorized settings and defaults |
 | `api.rs` | loopback bidirectional plugin HTTP server (`lumina-plugin/1`), constant-time token auth and non-destructive annotations |

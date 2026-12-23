@@ -2013,19 +2013,8 @@ fn duplicate_group_card(
             DuplicateKind::NearDuplicate => p.teal,
             DuplicateKind::SimilarBurst => p.amber,
         };
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(
-                RichText::new(if i18n::is_en() {
-                    format!("Group #{}", display_index + 1)
-                } else {
-                    format!("组 #{}", display_index + 1)
-                })
-                .size(14.0)
-                .strong()
-                .color(p.text),
-            );
-            widgets::pill(ui, group.kind.label(), kind_color);
+        let compact_header = ui.available_width() < 760.0;
+        let show_meta_pills = |ui: &mut Ui| {
             if group.kind == DuplicateKind::Exact {
                 let scope = classify_exact_duplicate_scope(&group.items);
                 let scope_col = match scope {
@@ -2065,6 +2054,8 @@ fn duplicate_group_card(
                 ),
                 p.amber,
             );
+        };
+        let mut show_actions = |ui: &mut Ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if widgets::btn_tinted(ui, i18n::tr("仅留优选", "Keep Best"), p.amber)
@@ -2096,7 +2087,33 @@ fn duplicate_group_card(
                     actions.enter_compare = Some((group_idx, focused_cand));
                 }
             });
+        };
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(
+                RichText::new(if i18n::is_en() {
+                    format!("Group #{}", display_index + 1)
+                } else {
+                    format!("组 #{}", display_index + 1)
+                })
+                .size(14.0)
+                .strong()
+                .color(p.text),
+            );
+            widgets::pill(ui, group.kind.label(), kind_color);
+            if !compact_header {
+                show_meta_pills(ui);
+            }
+            show_actions(ui);
         });
+        if compact_header {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                show_meta_pills(ui);
+            });
+        }
         let reason = i18n::translate_preferred_reason(&group.preferred_reason);
         if !reason.is_empty() {
             ui.add_space(3.0);

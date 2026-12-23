@@ -8,7 +8,7 @@ This guide covers two workflows in Lumina EXIF: configuring **EXIF Frame Waterma
 
 ## 1. EXIF Frame Watermark & Custom Logos
 
-Click **Frame Watermark** in the single-photo detail pane, or select multiple images in Browse and click **Batch Frame** to open the live preview dialog.
+Open the top-level **Frames & Marks** studio tab (`--studio` / `--watermark`), click **Frame Watermark** in the single-photo detail pane, or select multiple images in Browse and click **Batch Frame** to preview and export.
 
 ### Logo resolution priority
 
@@ -18,7 +18,7 @@ The frame renderer resolves logos strictly in three tiers:
 2. **Custom brand mappings**: case-insensitive substring rules matched against EXIF `Make` + `Model`. Uploaded images are resized to ≤512 px and stored as transparent PNGs inside `<config_dir>/watermark_logos/`.
    - The frame dialog strips model numbers automatically (e.g. `SONY ZV-E10M2` → `SONY`, `Panasonic DC-S1` → `Panasonic`) and offers a one-click **`Set Logo for <Brand>…`** button that updates the preview immediately.
    - Manage, remove, or browse stored logo files under **Settings → Workflow & Watermark**.
-3. **9 built-in original SDF parody emblems (zero trademark risk)**: when no custom PNG matches, Lumina EXIF automatically selects a crisp, original vector-SDF emblem (with subtle silver outlines on dark frames):
+3. **15 built-in original SDF parody emblems (zero trademark risk)**: when no custom PNG matches, Lumina EXIF automatically selects a crisp, original vector-SDF emblem (with subtle silver outlines on dark frames):
    - **Leica / Xiaomi**: Red-Dot Optik emblem
    - **SONY**: Amber `α` emblem
    - **Canon**: Crimson optical `C`-ring emblem
@@ -27,6 +27,12 @@ The frame renderer resolves logos strictly in three tiers:
    - **FUJIFILM**: Emerald Film Sprocket `F` emblem
    - **Hasselblad**: Monochrome Medium-Format `H` emblem
    - **RICOH / OM System / Olympus / SIGMA**: Slate Rangefinder emblem
+   - **DJI**: Aero titanium streamline `D` emblem
+   - **Insta360**: 360 Sphere ring emblem
+   - **GoPro**: Action Grid 4-step blue emblem
+   - **Apple / iPhone**: Tri-Lens Titanium emblem
+   - **HUAWEI**: X-Flare gold-crimson emblem
+   - **vivo / OPPO / OnePlus**: Prism Blue `V` emblem
    - **Fallback / Unknown**: Lumina Dual-Iris emblem (or switch to *Lumina Only* / *Text Only* in Settings)
 
 ### Choosing output resolution & dual-watermark format

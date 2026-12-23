@@ -30,29 +30,28 @@ Open any local folder or NAS/SMB share directly—no import catalog, no WebView,
 | **Batch EXIF & clock fixes** | Cryptic CLI flags or single-threaded UI freezes | Multi-select batch workbench with **multi-threaded Rust writes** (4–8× faster), `±d/h/m/s` time shift, one-click privacy scrub & templates |
 | **Geotagging & photo footprints** | Typing raw coordinates or configuring paid API keys | Embedded & full-screen **5-style keyless open map picker**; **interactive GPS footprint map** in Statistics with auto-fit bounds and click-to-locate |
 | **Burst culling & dedupe** | Naive dHash false positives & blurry thumbnails | **`v2` vision engine + zero-dependency auto-cull** (SHA-256 + DCT pHash + H+V dHash + YCbCr color grid + 5-ROI sharpness) + **1600 px side-by-side compare** |
-| **EXIF frames & anti-theft** | Slow manual framing; fragile watermarks that break on crop or grade | **4-style EXIF frames** + **9 original SDF brand emblems** / custom & private logos + `Original / 4K / 2560px` export + **dual watermarks** (Light JPEG fingerprint or 64×64 tiled LSB PNG) |
+| **EXIF frames & anti-theft** | Slow manual framing; fragile watermarks that break on crop or grade | Dedicated **Frames & Marks Studio** + **4-style EXIF frames** + **15 original SDF emblems** (incl. DJI, Apple, HUAWEI, Insta360) / custom & private logos + `Original / 4K / 2560px` + **dual watermarks** |
 | **Extensible plugins & safety** | Closed-source, cloud uploads, or bloated bundled AI runtimes | Live bilingual UI & 4-pane Settings Center; optional **`lumina-plugin/1` bidirectional plugin API** for external Ollama/ONNX/cloud culling (**never touches originals**); zero telemetry |
 
-### What's New in v0.3.0
+### What's New in v0.4.0
 
-- **Live Bilingual UI (EN / 简体中文) & 4-Pane Settings Center**: Switch languages live and tune scan/write threads, 1200/1600/2400 px compare ceilings, folder hiding, watermark stores, and local API options in one place.
-- **EXIF Frame Watermark (Custom Logos + Private Override)**: 4 presets (Classic White, Darkroom Gold, Blur Card, Polaroid Film) with 9 distinct original SDF emblems, one-click brand logo binding inside the preview dialog, and a global **Private Logo Only** override.
-- **Output Sizing & Dual-Watermark Modes**: Choose `Original / 4K (3840px) / Social (2560px)` plus **Light JPEG (Fingerprint)** for compact sharing or **Lossless PNG (3-channel RGB8 + 64×64 tiled LSB)** for offline archival tracing.
-- **v2 Crop- & Remix-Resilient Watermarking**: Self-synchronizing 64×64 tiled LSB + 20-anchor color-invariant structural hashes with horizontal mirror matching—surviving crops, occlusions, LUT grading, B&W filters, and JPEG recompression.
-- **Interactive Open-Map Footprints & Adaptive Analytics**: Real pan/zoom open-map canvas inside Statistics with auto-fit framing, count bubbles, bidirectional cluster focus, and clean bar fallbacks for 1–2 year archives.
-- **Zero-Dep Auto-Cull, `lumina-plugin/1` & Windows Intel Arc Stability**: Local optical pick/reject scoring, external AI annotation write-back, and default DX12 + Fifo + LowPower rendering on Windows to eliminate Vulkan/DWM flicker.
+- **Top-Level Frames & Marks Studio & 15 Original SDF Emblems**: Frame & watermark tools now live in a dedicated tab (`--studio`, `Ctrl+A` multi-select, one-click skippable first-launch onboarding). Built-in emblems expand to **15** (adding DJI, Insta360, GoPro, Apple, HUAWEI, and vivo/OPPO/OnePlus), plus a seamless `BlurCard` drop-shadow fix.
+- **Panasonic & Canon MakerNote Lens Fallback**: Automatically extracts missing `LensModel` tags from Panasonic (`0x0051`, e.g. `LUMIX S 20-60/F3.5-5.6`) and Canon (`0x0095`) MakerNotes across summary, details, and edit readback, with surgical `metacache` `schema = 2` refresh that preserves other brands' SMB caches.
+- **Stats Date Sessions, Floating Previews & Masonry Auto-Packing**: Double-click year/month bars to open filtered sessions, click/hover for representative photo previews, auto-pack sparse small-folder cards into the shortest column, and guard both the footprint map and cluster list against accidental wheel hijacking (click or 1.5 s dwell).
+- **Large-Library Duplicates & SMB Pipeline Speedups**: Waterfall gains **Load All Remaining**, infinite scroll, viewport virtualization, and smooth `0.28 s` back-to-top `↑`; paged view adds First/Last/Jump-to-page; exact groups label same-folder vs. cross-folder copies with right-click locate/reveal; SMB vision pipeline adds single-read hashing, 3-worker prefetch, 192 MB `ByteBudget`, and docked HD Compare filmstrips.
+- **Unified Typography, Rounded Previews & Video Tile Polish**: System CJK font leads `Proportional` for aligned mixed text and centered buttons; GPU rounded corners (`paint_rounded_image`) apply app-wide; light card borders, `btn_ghost`, and `item_spacing.x` leaks are fixed; dark video tiles gain elevated play badges, duration/format pills, and `-ss 0` / no-window `ffmpeg` fallback.
 
 > **Note**: Formerly *Exif Studio*, now renamed to **Lumina EXIF** (`for404cat/lumina-exif`). The Cargo package, executable name, and config/cache directory remain `exif-studio` for backward compatibility.
 
 ## Screenshots
 
-| Morning Dew Light Theme | Statistics Dashboard |
+| Morning Dew Light Theme | Frames & Marks Studio |
 | :---: | :---: |
-| ![Morning Dew light theme browse view](site/assets/en/browse-light.webp) | ![Statistics dashboard view](site/assets/en/stats.webp) |
+| ![Morning Dew light theme browse view](site/assets/en/browse-light.webp) | ![Frames and Marks studio view](site/assets/en/studio.webp) |
 
-| Duplicate Detection & Quality Picks (v2 Vision Engine) |
-| :---: |
-| ![Duplicate detection and quality pick view](site/assets/en/duplicates.webp) |
+| Statistics Dashboard | Duplicate Detection & Quality Picks (v2 Vision Engine) |
+| :---: | :---: |
+| ![Statistics dashboard view](site/assets/en/stats.webp) | ![Duplicate detection and quality pick view](site/assets/en/duplicates.webp) |
 
 ## Download
 
@@ -82,7 +81,7 @@ Every archive ships with a matching `.sha256` file; the combined list is in `SHA
 
 ### Metadata, batch workbench and online map GPS picker
 
-- Read camera, lens, resolution, capture time, exposure, aperture, shutter speed, focal length, ISO and GPS; full EXIF groups, collapsible summaries, raw-tag toggle and one-click "Extract as batch template".
+- **EXIF reading with MakerNote lens fallback**: reads camera, lens, resolution, capture time, exposure, aperture, shutter speed, focal length, ISO and GPS; falls back to Panasonic (`0x0051`) and Canon (`0x0095`) MakerNote lens tags when standard `LensModel` is absent; full EXIF groups, collapsible summaries, raw-tag toggle and one-click "Extract as batch template".
 - Single-photo and multi-select batch editing for artist, copyright, description, software, user comment, camera make/model, lens make/model, focal length, 35 mm equivalent, capture time and GPS; creates `.bak` backups by default.
 - **Multi-threaded Rust batch EXIF writer**: parallelized across CPU cores via `std::thread::scope` (4–8× faster on large batches); includes **batch timestamp shift (`±days/hours/minutes/seconds`)** to fix timezone mistakes or multi-camera clock drift while keeping burst intervals.
 - **Privacy scrubbing & manifest export**: one-click GPS strip, one-click full privacy scrub (clears GPS, camera, lens and author tags while preserving orientation), and CSV / JSON manifest export with optional SHA-256 checksums.
@@ -99,12 +98,12 @@ Every archive ships with a matching `.sha256` file; the combined list is in `SHA
   - Dedicated 1600 px HD decode channel with synchronized 1×–6× zoom/pan and winner highlights across resolution, size, sharpness and overall score.
   - Group switching (`Prev / Next group`) sits cleanly beneath the left base photo, candidate switching (`Prev / Next photo`) sits beneath the right candidate photo, plus a bottom filmstrip to jump to any frame or swap the base photo.
   - Supports returning via clicking blank margin, `Esc`, `Alt+←` or mouse Back side button, plus safe quarantine folder or Recycle Bin cleanup.
-- Paged (20 groups/page) and waterfall views; sort by count, reclaimable bytes, similarity, time or resolution.
+- Paged (20 groups/page with First/Last/Jump-to-page) and waterfall views (Load All Remaining, infinite scroll, viewport virtualization, and smooth `0.28 s` back-to-top `↑`); exact groups label same-folder vs. cross-folder copies with right-click **Locate in Browse** and **Reveal in Folder**; sort by count, reclaimable bytes, similarity, time or resolution.
 
 ### Statistics footprint map, EXIF frames and watermarking
 
-- **Interactive GPS footprint map & analytics**: aggregates counts, sizes, formats, gear, adaptive year/month distributions and exposure triangles; GPS locations render directly on the keyless open map engine (5 styles, auto-fit bounds, count bubbles, and bidirectional click-to-locate cluster cards).
-- **EXIF Frame Watermark (custom brand logos + private-logo override)**: 4 presets (Classic White, Darkroom Gold, Blur Card, Polaroid Film) with live preview and multi-threaded batch export; auto-strips camera model suffixes to detect the brand and match **9 distinct original SDF parody emblems** (Red-Dot Optik, Amber `α`, Crimson `C`, Obsidian `L` for Panasonic/LUMIX, Nikon `N`, Fuji `F`, Hasselblad `H`, Rangefinder, Lumina Dual-Iris), with one-click brand logo binding right inside the dialog and a global **Private Logo Only** override; includes `Original / 4K / Social 2560px` output tiers and dual-watermark output choices (lightweight JPEG with visual fingerprint vs. lossless 3-channel RGB PNG with pixel LSB).
+- **Interactive GPS footprint map & masonry analytics**: aggregates counts, sizes, formats, gear, adaptive year/month distributions (double-click to open filtered sessions, click/hover for representative previews), and exposure triangles; sparse folders auto-pack into the shortest column; GPS locations render on the keyless open map engine (5 styles, auto-fit bounds, count bubbles, click/1.5 s-dwell wheel guards and bidirectional cluster focus).
+- **Top-level Frames & Marks Studio (custom brand logos + private-logo override)**: dedicated tab (`--studio`, `Ctrl+A` multi-select, skippable onboarding) with 4 presets (Classic White, Darkroom Gold, Blur Card, Polaroid Film), live preview and multi-threaded batch export; auto-strips camera model suffixes to match **15 original SDF parody emblems** (Red-Dot Optik, Amber `α`, Crimson `C`, Obsidian `L`, Nikon `N`, Fuji `F`, Hasselblad `H`, Rangefinder, DJI, Insta360, GoPro, Apple, HUAWEI, vivo/OPPO/OnePlus, and Lumina Dual-Iris), with one-click brand logo binding and global **Private Logo Only** override; includes `Original / 4K / Social 2560px` tiers and dual-watermark output choices.
 - **v2 Crop- & Remix-Resilient Invisible Watermark**: writes an optimized 8-bit PNG copy (auto-strips redundant alpha on opaque photos with Adaptive filtering) without modifying the original, with optional passphrase scrambling. Uses **64×64 self-synchronizing tiled LSB with majority voting** so off-center crops (≥64 px) and local sticker/doodle occlusion still recover exact text directly.
 - **Multi-Scale Color-Invariant Visual Matching**: stores 20-anchor dual-axis gradient + 32×32 DCT structural hashes with horizontal mirror matching—surviving **heavy color grading/LUTs, B&W filters, flips, aspect crops, text overlays, and JPEG recompression**. LSB is not encryption.
 
@@ -227,10 +226,11 @@ src/
 │   ├── tab.rs         # per-tab state and batch edit draft (time shift / privacy scrub)
 │   ├── shell.rs       # top bar, dual-theme toggle, tab strip, status bar and welcome
 │   ├── browse.rs      # virtualized grid, multi-select, filters and left panel
+│   ├── studio.rs      # top-level Frames & Marks studio workspace and live preview
 │   ├── detail.rs      # single-photo inspector/editor and parallel batch workbench
 │   ├── lightbox.rs    # full-screen Lightbox viewer
-│   ├── stats.rs       # statistics dashboard and manifest export
-│   ├── duplicates.rs  # duplicate list and full-pane HD compare workspace
+│   ├── stats.rs       # statistics dashboard (masonry/date sessions) and manifest export
+│   ├── duplicates.rs  # duplicate list (waterfall/paged) and docked HD compare workspace
 │   ├── settings.rs    # settings modal
 │   ├── dialogs.rs     # delete/quarantine/watermark/external-open confirmations
 │   └── helpers.rs     # pure helpers, timeline axis and safe quarantine moves
@@ -238,12 +238,12 @@ src/
 ├── model.rs           # media entries, formats and formatting
 ├── scan.rs            # streaming discovery + parallel metadata reads
 ├── details.rs         # background full-EXIF details
-├── exif_io.rs         # EXIF read/write, grouping, embedded thumbnails
+├── exif_io.rs         # EXIF read/write (Panasonic/Canon MakerNote lens fallback), grouping & thumbs
 ├── i18n.rs            # bilingual English / Simplified Chinese localization
 ├── video.rs           # MP4/MOV container parser
-├── video_poster.rs
-├── vision.rs          # SHA-256, pHash, H+V dHash, YCbCr color grid, ROI sharpness & basic auto-cull
-├── frame_watermark.rs # EXIF frame watermark, 9 original SDF badges, custom/private logos & sizing
+├── video_poster.rs    # video posters (ffmpeg -ss 0 retry & no-window mode)
+├── vision.rs          # SHA-256, pHash, H+V dHash, YCbCr grid, SMB prefetch & 192 MB budget
+├── frame_watermark.rs # EXIF frame watermark, 15 original SDF badges, custom/private logos & sizing
 ├── watermark.rs       # v2 tiled LSB watermark, optimized PNG output & 20-anchor visual index
 ├── annotations.rs     # thread-safe non-destructive cull/plugin annotation store
 ├── stats.rs           # media analytics and GPS footprint cluster aggregation

@@ -27,22 +27,22 @@ FolderTab ──► scan ──► entries（媒体条目）
 | 模块 | 职责 |
 | --- | --- |
 | `main.rs` | 命令行参数、窗口、wgpu 后端初始化（Windows 默认 DX12 + LowPower，保留 `--vulkan`） |
-| `app/` | 模块化 UI 调度（`mod.rs`、`tab.rs`、`shell.rs`、`browse.rs`、`detail.rs`、`lightbox.rs`、`stats.rs`、`duplicates.rs`、`settings.rs`、`dialogs.rs`、`helpers.rs`） |
+| `app/` | 模块化 UI 调度（`mod.rs`、`tab.rs`、`shell.rs`、`browse.rs`、`studio.rs`、`detail.rs`、`lightbox.rs`、`stats.rs`、`duplicates.rs`、`settings.rs`、`dialogs.rs`、`helpers.rs`） |
 | `map_picker.rs` | 免 Key 开源/Esri 瓦片引擎、黑金 LUT 着色、磁盘缓存、Nominatim 搜索、地图选点与统计足迹地图 UI |
-| `frame_watermark.rs` | EXIF 画框水印（4 风格、9 套原创 SDF 徽章、自定义/私有商标、分辨率档位与明暗双水印） |
+| `frame_watermark.rs` | EXIF 画框水印（4 风格、15 套原创 SDF 徽章、自定义/私有商标、分辨率档位与明暗双水印） |
 | `annotations.rs` | 线程安全非破坏性选片/插件注解库（带写盘互斥锁与修订号校验） |
 | `i18n.rs` | 简体中文 / English 实时本地化映射 |
 | `model.rs` | `MediaEntry`、`ImageInfo`、`VideoInfo`、格式列表与格式化 |
 | `scan.rs` | 流式目录发现、并行元数据读取、扫描消息 |
 | `details.rs` | 详情线程，加载完整 EXIF 与可编辑字段 |
-| `exif_io.rs` | EXIF 读取、分组、缩略图提取、字段校验与写入 |
+| `exif_io.rs` | EXIF 读取（含松下/佳能 MakerNote 镜头名回退）、分组、缩略图提取、字段校验与写入 |
 | `video.rs` | MP4/MOV 家族容器解析，只读 |
-| `video_poster.rs` | 视频首帧：Windows Shell、macOS Quick Look、Linux ffmpeg |
-| `vision.rs` | SHA-256、32×32 pHash、128-bit H+V dHash、YCbCr 色彩网格、全分辨率 ROI 锐度、基础自动选片与实时重聚类 |
+| `video_poster.rs` | 视频首帧：Windows Shell、macOS Quick Look、ffmpeg（含 `-ss 0` 重试与无窗模式） |
+| `vision.rs` | SHA-256、32×32 pHash、128-bit H+V dHash、YCbCr 色彩网格、全分辨率 ROI 锐度、SMB 预取/192 MB 内存闸门与实时重聚类 |
 | `watermark.rs` | v2 64×64 分块平铺 LSB 水印、3 通道瘦身 PNG 写入、20 锚点色彩无关视觉索引与二创识别 |
 | `stats.rs` | 多维统计与 GPS 足迹聚点聚合 |
 | `cache.rs` | 缩略图磁盘缓存、容量上限与 LRU |
-| `metacache.rs` | 文件元数据 JSON 缓存 |
+| `metacache.rs` | 文件元数据 JSON 缓存（带 `schema` 定向增量刷新） |
 | `catalog.rs` | 星标持久化 |
 | `settings.rs` | 分类设置持久化与默认值 |
 | `api.rs` | 回环双向插件 HTTP 服务（`lumina-plugin/1`）、常数时间 Token 鉴权与非破坏性注解回写 |

@@ -1,10 +1,10 @@
 [package]
 name = "exif-studio"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.85"
 authors = ["for404cat"]
-description = "Blazing-fast local-first EXIF editor, keyless map GPS picker & v2 photo deduplicator in Rust"
+description = "Local-first Rust EXIF workbench: batch EXIF & MakerNote lens, EXIF frames & anti-crop watermarks, keyless GPS map, v2 dedup/HD compare & plugin API"
 readme = "README.md"
 homepage = "https://for404cat.github.io/lumina-exif/"
 repository = "https://github.com/for404cat/lumina-exif"
