@@ -1584,24 +1584,35 @@ fn draw_drop_shadow(canvas: &mut RgbaImage, x0: u32, y0: u32, w: u32, h: u32, ra
     let spread = (w.min(h) as f32 * 0.032).clamp(8.0, 44.0) as i32;
     let offset_y = (spread / 3).max(3);
     let min_x = (x0 as i32 - spread).max(0) as u32;
-    let min_y = (y0 as i32 - spread + offset_y).max(0) as u32;
+    let min_y = (y0 as i32 - spread).max(0) as u32;
     let max_x = (x0 as i32 + w as i32 + spread).min(canvas.width() as i32) as u32;
     let max_y = (y0 as i32 + h as i32 + spread + offset_y).min(canvas.height() as i32) as u32;
+    let r_skip = radius.ceil() as u32 + 2;
+    let inner_min_x = x0.saturating_add(r_skip);
+    let inner_max_x = x0.saturating_add(w).saturating_sub(r_skip);
+    let inner_min_y = y0.saturating_add(r_skip);
+    let inner_max_y = y0.saturating_add(h).saturating_sub(r_skip);
     let cx = x0 as f32 + w as f32 * 0.5;
     let cy = y0 as f32 + h as f32 * 0.5 + offset_y as f32;
     let bx = w as f32 * 0.5;
     let by = h as f32 * 0.5;
 
     for y in min_y..max_y {
+        let inside_y = y >= inner_min_y && y < inner_max_y;
         for x in min_x..max_x {
-            let d = rounded_box_sdf(x as f32 - cx, y as f32 - cy, bx, by, radius);
-            if d > 0.0 && d < spread as f32 {
-                let falloff = 1.0 - (d / spread as f32);
-                let alpha = (falloff * falloff * 0.42).clamp(0.0, 0.5);
-                let dst = canvas.get_pixel_mut(x, y);
-                dst[0] = (dst[0] as f32 * (1.0 - alpha)) as u8;
-                dst[1] = (dst[1] as f32 * (1.0 - alpha)) as u8;
-                dst[2] = (dst[2] as f32 * (1.0 - alpha)) as u8;
+            if inside_y && x >= inner_min_x && x < inner_max_x {
+                continue;
+            }
+            let d = rounded_box_sdf(x as f32 + 0.5 - cx, y as f32 + 0.5 - cy, bx, by, radius);
+            if d < spread as f32 {
+                let falloff = smoothstep(spread as f32, -(offset_y as f32), d);
+                let alpha = (falloff * falloff * 0.46).clamp(0.0, 0.5);
+                if alpha > 0.001 {
+                    let dst = canvas.get_pixel_mut(x, y);
+                    dst[0] = (dst[0] as f32 * (1.0 - alpha)) as u8;
+                    dst[1] = (dst[1] as f32 * (1.0 - alpha)) as u8;
+                    dst[2] = (dst[2] as f32 * (1.0 - alpha)) as u8;
+                }
             }
         }
     }
@@ -2109,5 +2120,27 @@ mod tests {
             }
             other => panic!("expected Visual recognition hit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn blur_card_drop_shadow_is_monotonic_without_hollow_gap() {
+        let mut canvas = RgbaImage::from_pixel(240, 200, Rgba([160, 160, 160, 255]));
+        draw_drop_shadow(&mut canvas, 40, 30, 160, 100, 12.0);
+
+        let edge_r = canvas.get_pixel(120, 130)[0];
+        assert!(
+            edge_r < 120,
+            "紧贴照片底边处应有最深柔和阴影，不应出现未压暗空隙，实际 R={edge_r}"
+        );
+        for y in 130..169 {
+            let cur = canvas.get_pixel(120, y)[0];
+            let next = canvas.get_pixel(120, y + 1)[0];
+            assert!(
+                next >= cur,
+                "底边阴影应向外单调渐亮（y={y}: {cur} -> y={}: {next}）",
+                y + 1
+            );
+        }
+        assert_eq!(canvas.get_pixel(120, 169)[0], 160);
     }
 }
