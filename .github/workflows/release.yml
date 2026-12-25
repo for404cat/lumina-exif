@@ -171,9 +171,16 @@ jobs:
               "- **Windows 10/11 x64**：解压 `exif-studio-v*-x86_64-windows.zip`，直接运行 `exif-studio.exe`。不需要安装，不需要运行库。\n"
               "- **Linux x64**：解压 `exif-studio-v*-x86_64-linux.tar.gz` 后执行 `./exif-studio`。需要 glibc 2.35 及以上（Ubuntu 22.04 / Debian 12 / Fedora 36 或更新）、X11 或 Wayland 桌面，以及中文字体（Noto Sans CJK / 文泉驿等）；文件选择器依赖 `xdg-desktop-portal`。\n"
               "- **macOS Apple Silicon (arm64)**：解压 `exif-studio-v*-arm64-macos.tar.gz` 后运行 `./exif-studio`（首次运行若遇未签名拦截，可在系统设置「隐私与安全性」中放行或执行 `xattr -dr com.apple.quarantine ./exif-studio`）。\n\n"
-              "每个压缩包都附带对应的 `.sha256`，合并校验清单见 `SHA256SUMS.txt`。\n\n"
-              f"**Full Changelog**: https://github.com/{repo}/compare/v0.2.0...v{ver}"
+              "每个压缩包都附带对应的 `.sha256`，合并校验清单见 `SHA256SUMS.txt`。"
           )
+          versions = re.findall(r"^## \[(\d+\.\d+\.\d+)\]", text, re.M)
+          prev = (
+              versions[versions.index(ver) + 1]
+              if ver in versions and versions.index(ver) + 1 < len(versions)
+              else None
+          )
+          if prev:
+              parts.append(f"**Full Changelog**: https://github.com/{repo}/compare/v{prev}...v{ver}")
           pathlib.Path("release_body.md").write_text("\n\n".join(parts) + "\n", encoding="utf-8")
           PY
           cat release_body.md
