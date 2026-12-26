@@ -6,7 +6,7 @@
 
 ## 1. 总体结构
 
-Exif Studio 是单进程桌面程序。UI 使用 `eframe`/`egui` 原生绘制，没有 WebView、前端资源包或数据库。目录中的媒体文件是唯一数据源，应用只维护内存索引和可删除的缓存。
+Lumina EXIF（白露影像台）是单进程桌面程序。UI 使用 `eframe`/`egui` 原生绘制，没有 WebView、前端资源包或数据库。目录中的媒体文件是唯一数据源，应用只维护内存索引和可删除的缓存。
 
 ```text
 用户选择目录
@@ -19,7 +19,7 @@ FolderTab ──► scan ──► entries（媒体条目）
     │                     └─► Vision ──► 相似组/优选星标
     │
     ├─► ImageService ──► 缩略图/预览纹理
-    └─► ApiRegistry ──► 本机只读 HTTP API
+    └─► ApiRegistry / AnnotationStore ──► 本机回环双向插件 API (lumina-plugin/1)
 ```
 
 模块职责：
@@ -46,7 +46,7 @@ FolderTab ──► scan ──► entries（媒体条目）
 | `catalog.rs` | 星标持久化 |
 | `settings.rs` | 分类设置持久化与默认值 |
 | `api.rs` | 回环双向插件 HTTP 服务（`lumina-plugin/1`）、常数时间 Token 鉴权与非破坏性注解回写 |
-| `platform.rs` | 配置目录、字体、系统回收站（`SHFileOperationW` / `gio trash` / `~/.Trash`）、文件管理器/播放器调用 |
+| `platform.rs` | 配置目录、字体、系统回收站（Windows `IFileOperation` + 卷能力探测 / `gio trash` / `~/.Trash`）、文件管理器/播放器调用 |
 | `widgets.rs` | 浅/深双主题色板、一次性缓存的 `128×80` 氛围渐变纹理、统一按钮组件、图表与动效 |
 
 ## 2. 线程模型
@@ -56,14 +56,13 @@ FolderTab ──► scan ──► entries（媒体条目）
 | 目录发现 | 每个扫描任务 1 个线程 | `ScanMsg::Discovering/Started` |
 | 元数据读取 | 4–24 个工作线程 | 有序 `ScanMsg::Entries`，批量 32 条 |
 | 缩略图 | 4–8 个工作线程 | `ImageResult`，UI 侧限制每帧上传 8 张纹理 |
-| 大图预览 | 1 个工作线程 | `ImageResult` |
+| 大图预览 | 1 个合并队列工作线程（`ImageService::new_coalescing`） | `ImageResult` |
 | 查重高清对比 | 2 个工作线程（独立 1600px 通道） | `ImageResult`，独立 LRU 纹理表 |
 | 在线地图瓦片与搜索 | 4 个 LIFO 瓦片线程 + 按需地理编码线程 | `TileResult` / `Vec<GeoHit>` 通道轮询 |
-| 批量 EXIF 写入 | `std::thread::scope` 最多 8 线程并发分片 | 完成后统一更新缓存与 UI |
+| 批量 EXIF / 删除 / 隔离 / 清单导出 | 统一后台 `BackgroundTask`（支持取消与进度弹窗；批量 EXIF 最多 16 线程分片） | `mpsc` 结果完成后统一更新缓存与 UI |
 | 完整 EXIF 详情 | 1 个线程 | `DetailsResult` |
 | 视觉分析 | 1 个协调线程 + 4–16 个计算线程 | `VisionMsg::Progress/Finished/Failed` |
-| 水印写入/识别 | 每次操作 1 个临时线程 | `mpsc` 结果，对话框轮询 |
-| EXIF 画框预览/导出 | 预览 1 线程；批量导出最多 16 并发线程 | `mpsc` 结果，同步入库视觉指纹 |
+| 水印写入/识别与画框导出 | `ViewTab::Studio` 统一工坊（预览 1 线程带序号丢弃旧帧；批量导出最多 16 并发线程） | `mpsc` 结果，同步入库视觉指纹并注册输出 |
 | 本地插件 API | 1 个服务线程 | 共享 `ApiRegistry` 与 `AnnotationStore` |
 
 UI 线程只在 `ExifStudioApp::ui` 中轮询这些通道。扫描、解码、EXIF 写入和视觉分析不会在 UI 线程执行；少数工作仍留在 UI 线程，例如缓存命中查询、视觉报告重建、配置写盘和 API 快照生成。这些路径都使用有界数据或被节流，新增功能时不要把大文件 IO 放回 UI 线程。
@@ -204,12 +203,13 @@ ImageResult { path, max_size, cache_key, result: Result<ColorImage, String> }
 - 宽高缺失时使用 `image::image_dimensions` 兜底。
 - 损坏或不支持的图片返回简洁提示，原始错误只放在悬停提示里。
 
-写入路径（`exif_io::save_edits`）：
+写入路径（`exif_io::save_edits_with_baseline`）：
 
-1. 读取并解析现有 EXIF；如果文件已有无法安全解析的结构，直接拒绝写入。
-2. 校验 ISO、光圈、快门、焦距、方向、GPS 等字段。
-3. 按设置创建 `.bak` 备份副本。
-4. 使用 `little_exif` 写回原文件。
+1. 将原文件读入内存字节缓冲（`load_metadata_from_bytes`），解析现有 EXIF；若文件已有无法安全解析的结构，直接拒绝写入。
+2. 校验 ISO、光圈、快门、焦距、方向、GPS 等字段，拒绝 `NaN`/`Infinity`、负分母和空参考方向坐标。
+3. 仅更新相对基线发生变化的标签，保留原有快门/光圈精度；必要时从 MakerNote 提取镜头名并移除不安全的 TIFF 相对偏移 `MakerNote`。
+4. 按设置创建 `.bak` 备份副本。
+5. 使用 `little_exif::Metadata::write_to_vec`（全部标签清空时调用 `clear_metadata`）写入字节缓冲，再通过同目录临时文件 + `sync_all()` + 原子重命名替换目标文件；全量隐私脱敏由 `exif_io::strip_all_privacy` 直接剥离敏感段/块。
 
 写入不是数据库事务；备份是失败后的恢复手段。任何修改写入逻辑的改动都必须保留“先解析、再校验、必要时备份”的顺序，并补充对应测试。
 
@@ -232,23 +232,22 @@ ImageResult { path, max_size, cache_key, result: Result<ColorImage, String> }
 
 视觉指纹由 `vision.rs` 计算：
 
-- 9×8 灰度图得到 64 位 dHash。
-- 64×64 灰度图计算亮度、对比度和拉普拉斯锐度。
-- 8×8 平均 RGB 用于颜色距离。
-- 质量分综合锐度、对比度、曝光、分辨率和过曝/欠曝比例。
+- SHA-256 内容哈希（仅在同文件大小出现 ≥ 2 个文件时按需计算）。
+- 32×32 → 8×8 低频 AC 64 位 DCT pHash。
+- 9×8 水平 + 8×9 垂直共 128 位双轴 dHash。
+- 4×4 空间 YCbCr 色彩网格与平均 RGB。
+- 全分辨率 5-ROI 拉普拉斯锐度（边界安全夹紧）、亮度、对比度与高光/暗部裁切比。
 
-聚类使用 4 个 16 位桶加鸽巢探测：距离阈值 6 的候选对至少会在一个 16 位块中相差不超过 1 位，因此每个块只探测 17 个 key，避免 37k 图片两两比较。另有长宽比和平均颜色阈值过滤误匹配。
+聚类使用哈希分桶探测加敏感度感知的多特征护栏（`UnionFind` 同时记录最低分 `origin` 与最高分 `anchor`，合并非单元素簇时交叉校验全部 4 组锚点对防止递增链式漂移），避免大规模图库两两比较。
 
-每组内按“分辨率 0.45、锐度 0.33、对比度 0.12、曝光 0.10”的综合分选出优选。报告完成后，`duplicate_order` 才根据用户选择的重复数量、时间或分辨率排序生成，`duplicates_revision` 用于让旧顺序失效。
-
-视觉分析只在打开“查重”后启动，并且在切换视图动画结束后开始。扫描完成时如果缓存中已有报告，会先构建一个临时报告，让浏览视图的自动优选星标立即可见。dHash 和画质评分是 CPU 位运算，GPU 不参与计算。
+每组内按“分辨率 0.38、锐度 0.34、曝光 0.13、对比度 0.08、压缩保留率 0.07”的综合分选出优选。报告保留完整指纹支持零重解码实时重聚类，完成后按 `duplicate_order` 映射展示顺序。
 
 ## 11. 统计、星标、水印与 API
 
-- `stats.rs` 在 `stats_dirty` 时对整个 `entries` 做一次聚合，结果缓存在 `FolderTab::stats`。
-- `catalog.rs` 把手动星标和“取消自动优选”保存到 `ratings.json`，不修改照片文件。
-- `watermark.rs` 将文本写入 PNG 副本的 LSB。格式为 9 字节头（`EXSW` + 版本 + 长度）加文本；口令用于打散位序，不是加密。视觉索引保存 dHash、pHash 和平均颜色，用于截图/压缩后的本机匹配，索引上限 2000 条、16MB，搜索预算 2.2 秒。
-- `api.rs` 的 `ApiRegistry` 由 UI 线程发布快照，最多每秒一次。HTTP 线程只读这个快照，不持有 `FolderTab`，因此 API 不会与 UI 争用扫描状态。启用 API 且目录很大时，快照生成本身会遍历所有条目，这是已知成本。
+- `stats.rs` 在 `stats_dirty` 时对整个 `entries` 做一次聚合（过滤异常 GPS/光圈/0mm 焦距并归一化 `-0.00`/`-180.00`），结果缓存在 `FolderTab::stats` 并记录真实聚点总数 `total_gps_clusters`。
+- `catalog.rs` 把手动星标和“取消自动优选”保存到 `ratings.json`，不修改照片文件；查重批量清理会自动保护手动星标项。
+- `watermark.rs` 实现 v2 64×64 分块平铺 LSB 暗水印（3×3 二维抗遮挡采样、3 通道瘦身 PNG 输出并保留 ICC Profile）以及 20 锚点色彩无关视觉索引，与 `frame_watermark.rs` 统一收口于 `ViewTab::Studio` 工坊。
+- `api.rs` 实现回环双向插件协议（`lumina-plugin/1`）：`ApiRegistry` 提供只读快照（懒分页、路径规范化、并发连接上限 8、关闭时 `unblock` 退出），`AnnotationStore` 接收外部 AI 插件的非破坏性注解回写（带写盘锁与 128 MB 容量限制）。
 
 ## 12. 性能敏感点
 
@@ -268,12 +267,12 @@ ImageResult { path, max_size, cache_key, result: Result<ColorImage, String> }
 
 | 需求 | 主要文件 |
 | --- | --- |
-| 新 EXIF 字段 | `model.rs`、`exif_io.rs`、`app.rs`（编辑表单） |
+| 新 EXIF 字段 | `model.rs`、`exif_io.rs`、`src/app/detail.rs`（编辑表单） |
 | 新图片格式 | `model.rs`、`Cargo.toml`、`thumbs.rs`、`vision.rs` |
 | 新视频容器 | `model.rs`、`video.rs`、`video_poster.rs` |
-| 新视图/面板 | `app.rs` 的 `ViewTab`、`view_switch`、`central_*` |
-| 新排序 | `settings.rs`、`app.rs` 的 `refresh_filter` / duplicate order |
-| 新设置 | `settings.rs`、`app.rs` 的设置窗口与 `apply_settings` |
+| 新视图/面板 | `src/app/tab.rs` 的 `ViewTab`、`src/app/shell.rs`、`src/app/mod.rs` 的 `central_*` 分发 |
+| 新排序 | `settings.rs`、`src/app/helpers.rs` 的 `refresh_filter` / duplicate order |
+| 新设置 | `settings.rs`、`src/app/settings.rs`、`src/app/mod.rs` 的 `apply_settings` |
 | 新 API 字段/端点 | `api.rs`、`docs/API.md` |
 | 新缓存格式 | 对应模块和 `CACHE_VERSION` |
 

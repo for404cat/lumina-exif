@@ -10,6 +10,35 @@
 - 搜索语法与保存的筛选（智能相册）。
 - 目录变更监听与增量刷新。
 
+## [0.4.1] - 2026-12-26
+
+稳定性、数据安全与体验打磨版本：全面重构 EXIF 原子写盘与真隐私脱敏、升级 Windows 回收站为 `IFileOperation` 并阻断无回收站卷的静默永久删、将批量 EXIF/删除/隔离/导出统一迁入可取消的后台任务队列、将旧版水印/画框弹窗统一收口至顶层 `Studio` 工作台、补齐内嵌地图 1.5s 滚轮守卫及「完整信息 → 位置信息」只读地图预览，并同步修复视觉查重、暗水印、视频解析、本地 API 与双语细节问题。
+
+### 安全与稳定性修复
+
+- **EXIF 原子写盘、基线差异保存与真隐私脱敏**：`exif_io` 改为内存字节缓冲 + 同目录临时文件 `sync_all()` + 原子 `rename`；`save_edits_with_baseline` 仅更新相对基线变动的字段、保住快门（`0.8s` 等）与光圈（`f/0.95`）精度、清空末标签补调 `Metadata::clear_metadata`、重定位前提取镜头名并剥离不安全 `MakerNote`；`strip_all_privacy` 真正剥离 JPEG `APP1`/`APP12`/`APP13`/`COM` 与 PNG 文本/EXIF 块并保留方向/ICC/尺寸（带 `kamadak-exif` 方向兜底）；校验拒绝 `NaN`/`Infinity`、负分母和空参考方向坐标。
+- **Windows 回收站安全防护与路径清洗**：改用 COM `IFileOperation` + `FOFX_RECYCLEONDELETE` + `SHQueryRecycleBinW` 卷能力探测；检测到 SMB/UNC 或无回收站的驱动器时禁用「移至系统回收站」并提供「安全移入隔离区」替代入口，杜绝静默永久删除；修复 `\\?\UNC\` 路径清洗与资源管理器定位引号。
+- **全量异步后台任务与确认弹窗**：批量 EXIF（含隐私脱敏与仅清 GPS 二次确认，明确展示目标数及 `.bak` 开关状态）、批量删除、批量隔离及 CSV/JSON 清单导出统一迁入带进度条与「取消任务」按钮的 `BackgroundTask`，不再阻塞 UI 线程。
+- **状态机与未保存编辑保护**：修复切换文件未保存确认弹窗的死循环（`TabAction::Select` 先清 `details`/`details_request`）；新增 `ToggleRecursive` 与窗口关闭未保存拦截；`remove_paths` 立即清空 `filtered` 防扫描期越界并按路径重映射 `DuplicateCompare`；`load_template_from` 重置残留勾选标志。
+- **视觉查重、暗水印、视频、地图与 API 加固**：
+  - `vision.rs` 夹紧 5-ROI 锐度边界、`UnionFind` 同时追踪 `origin` 与 `anchor` 阻断递增链式漂移；
+  - `watermark.rs` 升级 3×3 采样防止 `rows % 5 == 0` 时左边缘裁切塌缩，新增 `is_textured` 拦纯色误报与错口令拒绝；`frame_watermark.rs` 防止文件名误判品牌与并发重名覆盖，并保留 ICC Profile；
+  - `video.rs` / `video_poster.rs` 支持 QuickTime 非 FullBox `meta`、`tkhd` 旋转交换、`u128` `stts` 防溢出、`u32::MAX`/`u64::MAX` 未知时长哨兵，移除 GDI `GetDIBits` 前误调的 `SelectObject` 并加入 15s 超时清理；
+  - `map_picker.rs` 修复跨越 ±180° 国际日期变更线的渲染与框选、支持搜索取消与缓存清理；`stats.rs` 过滤异常值并归一 `-0.00`/`-180.00`，记录真实聚点总数 `total_gps_clusters`；
+  - `api.rs` 限制最大 8 并发（超限返回 503）、路径规范化、懒分页与退出 `unblock()`；`annotations`/`catalog`/`metacache`/`cache`/`settings` 补齐写盘互斥锁、Windows 路径键归一、容量上限裁剪与 Unix `0o600` 权限。
+
+### 交互与体验优化
+
+- **「完整信息 → 位置信息」只读 GPS 地图与统一 1.5s 滚轮守卫**：展开「位置信息」折叠卡即可看到只读地图预览（含 5 样式切换、居中 `◎` 与「复制坐标」按钮，带 GPS 视频自动生成同款兜底卡片）；单图/批量编辑与详情页全部内嵌地图统一采用点击或静止停留 1.5s 解锁滚轮防误触守卫（全屏大地图选点弹窗保持立即可缩放）。
+- **工坊收口（移除旧版重复弹窗）**：删除详情页重复的旧版隐写/画框弹窗（清理约 63 KB 冗余代码），全部统一收口至顶层 `ViewTab::Studio`；修复跨标签导出注册、预览序号防乱序、嵌入任务进度动画、设置同步及关闭末标签页清理。
+- **查重与对比工作台打磨**：「双列」/「2-Col」统一改名「瀑布流」/「Waterfall」；跨目录或重名组卡片显示相对子目录；批量清理与「仅留优选」自动保护手动星标；高清对比夹紧拖拽范围、失败态提供「重试」按钮、底栏胶囊与切组/切张按钮分两行避免 1080px 重叠。
+- **浏览、灯箱、统计、快捷键与双语完善**：浏览缩放滑块两侧加 `−`/`+` 按钮、修正单选复选框提示；详情去冗余路径行并统一编辑页签按钮；灯箱支持 `Shift+=`、夹紧拖拽、跳过视频与友好错误文案；统计补齐无日期数量与真实聚点总数、零值柱不可点、视频年份不弹照片提示、`bar_row` 单行省略号；所有弹窗补齐 `Esc` 与遮罩隔离，CLI `--light`/`--dark`/`--en`/`--zh`/`--lang` 改为非持久化临时覆盖并支持 `--help`/`--version`/多路径启动；补全英文 i18n 键与硬编码提示。
+
+### 工程与测试
+
+- 新增覆盖 Windows 路径清洗/UNC 回收站能力、EXIF 精度与隐私脱敏、异常值校验、QuickTime 旋转与 `stts` 防溢出、5-ROI 窄图与 `UnionFind` 漂移链、暗水印 3×3 与纯色/错口令防护、模板清空残留标志、`remove_paths` 重映射、内嵌与只读地图 1.5s 滚轮守卫等回归单测（`cargo test --locked --all-targets`：**96 passed / 0 failed / 3 ignored**）。
+- 同步更新 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/ARCHITECTURE.en.md](docs/ARCHITECTURE.en.md)。
+
 ## [0.4.0] - 2026-12-23
 
 **Lumina EXIF（白露影像台）** 核心工作台升级：新增顶层「个性水印 / 画框」工作台与 15 套原创 SDF 徽章（含 DJI）、松下/佳能 `MakerNote` 镜头名解析与老缓存定向刷新、统计页双列自动归位补齐与日期会话预览、查重大库瀑布流/分页效率重构、SMB 视觉查重流水线提速，以及全站字体居中、圆角缩略图与 `BlurCard` 阴影细节全面打磨。
@@ -134,7 +163,8 @@
 - 视频元数据只读；Linux/macOS 的视频封面依赖外部工具。
 - 本版本仅提供源码构建，没有预编译产物。
 
-[Unreleased]: https://github.com/for404cat/lumina-exif/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/for404cat/lumina-exif/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/for404cat/lumina-exif/releases/tag/v0.4.1
 [0.4.0]: https://github.com/for404cat/lumina-exif/releases/tag/v0.4.0
 [0.3.0]: https://github.com/for404cat/lumina-exif/releases/tag/v0.3.0
 [0.2.0]: https://github.com/for404cat/lumina-exif/releases/tag/v0.2.0

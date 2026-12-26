@@ -6,7 +6,7 @@ This document explains how the code is organized, how state moves through the ap
 
 ## 1. Overall shape
 
-Exif Studio is a single-process desktop application. The UI is drawn with `eframe`/`egui`; there is no WebView, frontend bundle or database. Media files on disk are the only source of truth. The app keeps an in-memory index and disposable caches.
+Lumina EXIF is a single-process desktop application. The UI is drawn with `eframe`/`egui`; there is no WebView, frontend bundle or database. Media files on disk are the only source of truth. The app keeps an in-memory index and disposable caches.
 
 ```text
 user selects a folder
@@ -19,7 +19,7 @@ FolderTab ──► scan ──► entries (media records)
     │                     └─► Vision ──► duplicate groups / auto picks
     │
     ├─► ImageService ──► thumbnail/preview textures
-    └─► ApiRegistry ──► loopback read-only HTTP API
+    └─► ApiRegistry / AnnotationStore ──► loopback bidirectional plugin API (lumina-plugin/1)
 ```
 
 Module responsibilities:
@@ -46,7 +46,7 @@ Module responsibilities:
 | `catalog.rs` | persistent ratings |
 | `settings.rs` | persisted categorized settings and defaults |
 | `api.rs` | loopback bidirectional plugin HTTP server (`lumina-plugin/1`), constant-time token auth and non-destructive annotations |
-| `platform.rs` | config directories, fonts, OS Recycle Bin/Trash (`SHFileOperationW` / `gio trash` / `~/.Trash`), external launchers |
+| `platform.rs` | config directories, fonts, OS Recycle Bin/Trash (Windows `IFileOperation` + volume capability probing / `gio trash` / `~/.Trash`), external launchers |
 | `widgets.rs` | dual-theme palettes, cached `128×80` ambient gradient texture, unified buttons, charts and transitions |
 
 ## 2. Thread model
@@ -56,14 +56,13 @@ Module responsibilities:
 | Directory discovery | one per scan job | `ScanMsg::Discovering/Started` |
 | Metadata reads | 4–24 workers | ordered `ScanMsg::Entries`, batches of 32 |
 | Thumbnails | 4–8 workers | `ImageResult`; the UI uploads at most 8 textures per frame |
-| Preview | 1 worker | `ImageResult` |
+| Preview | 1 coalescing worker (`ImageService::new_coalescing`) | `ImageResult` |
 | Duplicate HD compare | 2 workers (dedicated 1600 px channel) | `ImageResult` with separate LRU texture cache |
 | Online map tiles & geocode | 4 LIFO tile workers + on-demand geocode thread | `TileResult` / `Vec<GeoHit>` channels |
-| Batch EXIF writes | `std::thread::scope` up to 8 parallel workers | merged back into caches and tab entries |
+| Batch EXIF / Delete / Quarantine / Manifest Export | unified cancellable `BackgroundTask` (progress modal; batch EXIF up to 16 workers) | `mpsc` result merged back into caches and tab entries |
 | Full EXIF details | 1 thread | `DetailsResult` |
 | Vision analysis | 1 coordinator + 4–16 compute workers | `VisionMsg::Progress/Finished/Failed` |
-| Watermark write/extract | one temporary thread per operation | `mpsc` result polled by the dialog |
-| EXIF frame preview/export | 1 preview thread; up to 16 parallel batch export workers | `mpsc` result; syncs visual fingerprints |
+| Watermark & EXIF frame studio | unified `ViewTab::Studio` (1 preview worker with sequence guard; up to 16 parallel batch export workers) | `mpsc` result; syncs visual fingerprints and registers outputs |
 | Local plugin API | 1 server thread | shared `ApiRegistry` and `AnnotationStore` |
 
 The UI thread polls these channels in `ExifStudioApp::ui`. Scanning, decoding, EXIF writing and visual analysis do not run on the UI thread. A few tasks still do: cache-hit lookups, rebuilding a cached vision report, writing settings, and generating the API snapshot. They operate on bounded data or are throttled. Do not move large file IO back into the UI thread.
@@ -204,12 +203,13 @@ Read path:
 - Missing dimensions fall back to `image::image_dimensions`.
 - Damaged or unsupported images produce a short message; the raw error is only shown in a hover tooltip.
 
-Write path (`exif_io::save_edits`):
+Write path (`exif_io::save_edits_with_baseline`):
 
-1. Read and parse existing EXIF. If existing metadata cannot be parsed safely, refuse the write.
-2. Validate ISO, aperture, shutter, focal length, orientation and GPS.
-3. Create a `.bak` copy according to settings.
-4. Write the original file with `little_exif`.
+1. Read the file into an in-memory byte buffer (`load_metadata_from_bytes`) and parse existing EXIF. If existing metadata cannot be parsed safely, refuse the write.
+2. Validate ISO, aperture, shutter, focal length, orientation and GPS (rejecting `NaN`/`Infinity`, negative denominators and missing-ref Null Island coordinates).
+3. Update only fields changed relative to baseline, preserving shutter/aperture precision; promote MakerNote lens names and strip unsafe TIFF-relative `MakerNote` pointers before relocation.
+4. Create a `.bak` copy according to settings.
+5. Write with `little_exif::Metadata::write_to_vec` (or `clear_metadata` when all tags are removed), then persist via sibling temp file + `sync_all()` + atomic `rename`. Full privacy scrubbing runs through `exif_io::strip_all_privacy`.
 
 This is not a database transaction; the backup is the recovery path. Any change to writing must preserve “parse, validate, optionally back up” and add tests.
 
@@ -232,23 +232,22 @@ Posters are handled by `video_poster.rs`: Windows Shell first, then ffmpeg; macO
 
 `vision.rs` computes:
 
-- A 64-bit dHash from a 9×8 grayscale image.
-- Brightness, contrast and Laplacian sharpness from a 64×64 grayscale image.
-- Average RGB from an 8×8 image for color distance filtering.
-- A quality score combining sharpness, contrast, exposure, resolution and clipping.
+- SHA-256 content hashes (computed lazily when >= 2 files share the same byte size).
+- A 64-bit separable 2D DCT pHash (32×32 → 8×8 low-freq AC).
+- Dual-axis 128-bit H+V dHash (9×8 horizontal + 8×9 vertical).
+- A 4×4 spatial YCbCr color grid and average RGB.
+- Full-resolution 5-ROI Laplacian sharpness (bounds-clamped), brightness, contrast and highlight/shadow clipping ratios.
 
-Clustering uses four 16-bit buckets and pigeonhole probing. Any pair within distance 6 must agree within one bit in at least one 16-bit block, so each block only probes 17 keys instead of comparing all 37k photos pairwise. Aspect ratio and average color thresholds filter false matches.
+Clustering uses hash-bucket probing with sensitivity-aware multi-feature guards (`UnionFind` tracks both lowest-scored `origin` and highest-scored `anchor`, cross-checking all 4 anchor pairs on non-singleton merges to prevent monotonic drift chains).
 
-Inside a group, the preferred frame is scored with resolution 0.45, sharpness 0.33, contrast 0.12 and exposure 0.10. The display order (`duplicate_order`) is generated separately from the report according to duplicate count, time or resolution. `duplicates_revision` invalidates stale orders.
-
-Visual analysis starts only after the Duplicates view opens, after the transition animation. If a cached report exists when scanning finishes, a provisional report is built first so auto-pick stars appear in Browse immediately. dHash and quality scoring are CPU bit operations; the GPU is not involved.
+Inside a group, the preferred frame is scored with resolution 0.38, sharpness 0.34, exposure 0.13, contrast 0.08 and compression fidelity 0.07. Retained fingerprints support instant sensitivity reclustering, and `duplicate_order` maps display order separately from raw groups.
 
 ## 11. Statistics, ratings, watermark and API
 
-- `stats.rs` aggregates all `entries` once when `stats_dirty` is set and stores the result in `FolderTab::stats`.
-- `catalog.rs` saves manual stars and “cancel auto pick” decisions in `ratings.json`; it never modifies photo files.
-- `watermark.rs` writes text into the LSB of a PNG copy. The payload is a 9-byte header (`EXSW`, version, length) plus text. The passphrase scrambles bit positions; it is not encryption. The visual index stores dHash, pHash and average color for local matching after screenshots or recompression. It is capped at 2,000 records / 16 MB with a 2.2-second search budget.
-- `api.rs` publishes an `ApiRegistry` snapshot from the UI thread at most once per second. The HTTP thread only reads that snapshot and never holds `FolderTab`, so API access does not contend with scanning state. With large folders, generating the snapshot itself walks every entry; this is a known cost.
+- `stats.rs` aggregates all `entries` once when `stats_dirty` is set (filtering invalid GPS/aperture/0mm focal values and normalizing `-0.00`/`-180.00`), caching the result in `FolderTab::stats` along with `total_gps_clusters`.
+- `catalog.rs` saves manual stars and “cancel auto pick” decisions in `ratings.json`; batch cleanup automatically protects manually starred photos.
+- `watermark.rs` implements the v2 64×64 tiled LSB watermark (3×3 2D occlusion-resistant sampler, optimized 3-channel PNG output preserving ICC profiles) plus a 20-anchor color-invariant visual index, unified with `frame_watermark.rs` under `ViewTab::Studio`.
+- `api.rs` implements the loopback bidirectional plugin protocol (`lumina-plugin/1`): `ApiRegistry` serves read-only snapshots (lazy pagination, normalized path matching, max 8 concurrent connections, clean shutdown via `unblock()`), while `AnnotationStore` receives non-destructive AI plugin annotations (mutex-serialized saves, 128 MB cap).
 
 ## 12. Performance-sensitive points
 
@@ -268,12 +267,12 @@ The repository has a baseline on one Windows machine over SMB: 39,496 files scan
 
 | Need | Main files |
 | --- | --- |
-| New EXIF field | `model.rs`, `exif_io.rs`, `app.rs` (edit form) |
+| New EXIF field | `model.rs`, `exif_io.rs`, `src/app/detail.rs` (edit form) |
 | New image format | `model.rs`, `Cargo.toml`, `thumbs.rs`, `vision.rs` |
 | New video container | `model.rs`, `video.rs`, `video_poster.rs` |
-| New view/panel | `app.rs` (`ViewTab`, `view_switch`, `central_*`) |
-| New sort mode | `settings.rs`, `refresh_filter` / duplicate order in `app.rs` |
-| New setting | `settings.rs`, settings window and `apply_settings` in `app.rs` |
+| New view/panel | `ViewTab` in `src/app/tab.rs`, `src/app/shell.rs`, `central_*` in `src/app/mod.rs` |
+| New sort mode | `settings.rs`, `refresh_filter` / duplicate order in `src/app/helpers.rs` |
+| New setting | `settings.rs`, settings window in `src/app/settings.rs`, `apply_settings` in `src/app/mod.rs` |
 | New API field/endpoint | `api.rs`, `docs/API.en.md` |
 | New cache format | the owning module and its `CACHE_VERSION` |
 

@@ -38,7 +38,7 @@ Returns app name, version, protocol identifier, and live capability flags.
 {
   "ok": true,
   "name": "Lumina EXIF",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "protocol": "lumina-plugin/1",
   "capabilities": {
     "read_metadata": true,

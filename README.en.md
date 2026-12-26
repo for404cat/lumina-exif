@@ -33,13 +33,13 @@ Open any local folder or NAS/SMB share directly—no import catalog, no WebView,
 | **EXIF frames & anti-theft** | Slow manual framing; fragile watermarks that break on crop or grade | Dedicated **Frames & Marks Studio** + **4-style EXIF frames** + **15 original SDF emblems** (incl. DJI, Apple, HUAWEI, Insta360) / custom & private logos + `Original / 4K / 2560px` + **dual watermarks** |
 | **Extensible plugins & safety** | Closed-source, cloud uploads, or bloated bundled AI runtimes | Live bilingual UI & 4-pane Settings Center; optional **`lumina-plugin/1` bidirectional plugin API** for external Ollama/ONNX/cloud culling (**never touches originals**); zero telemetry |
 
-### What's New in v0.4.0
+### What's New in v0.4.1
 
-- **Top-Level Frames & Marks Studio & 15 Original SDF Emblems**: Frame & watermark tools now live in a dedicated tab (`--studio`, `Ctrl+A` multi-select, one-click skippable first-launch onboarding). Built-in emblems expand to **15** (adding DJI, Insta360, GoPro, Apple, HUAWEI, and vivo/OPPO/OnePlus), plus a seamless `BlurCard` drop-shadow fix.
-- **Panasonic & Canon MakerNote Lens Fallback**: Automatically extracts missing `LensModel` tags from Panasonic (`0x0051`, e.g. `LUMIX S 20-60/F3.5-5.6`) and Canon (`0x0095`) MakerNotes across summary, details, and edit readback, with surgical `metacache` `schema = 2` refresh that preserves other brands' SMB caches.
-- **Stats Date Sessions, Floating Previews & Masonry Auto-Packing**: Double-click year/month bars to open filtered sessions, click/hover for representative photo previews, auto-pack sparse small-folder cards into the shortest column, and guard both the footprint map and cluster list against accidental wheel hijacking (click or 1.5 s dwell).
-- **Large-Library Duplicates & SMB Pipeline Speedups**: Waterfall gains **Load All Remaining**, infinite scroll, viewport virtualization, and smooth `0.28 s` back-to-top `↑`; paged view adds First/Last/Jump-to-page; exact groups label same-folder vs. cross-folder copies with right-click locate/reveal; SMB vision pipeline adds single-read hashing, 3-worker prefetch, 192 MB `ByteBudget`, and docked HD Compare filmstrips.
-- **Unified Typography, Rounded Previews & Video Tile Polish**: System CJK font leads `Proportional` for aligned mixed text and centered buttons; GPU rounded corners (`paint_rounded_image`) apply app-wide; light card borders, `btn_ghost`, and `item_spacing.x` leaks are fixed; dark video tiles gain elevated play badges, duration/format pills, and `-ss 0` / no-window `ffmpeg` fallback.
+- **Atomic EXIF Writes & True Privacy Scrubbing**: Writes now go through in-memory byte buffers, sibling temp files with `sync_all()`, and atomic `rename`; baseline-diff saves preserve shutter/aperture precision, clear the last tag with `clear_metadata`, promote MakerNote lenses, and strip unsafe `MakerNote` pointers; full privacy scrub strips JPEG `APP1`/`APP12`/`APP13`/`COM` and PNG text/EXIF chunks while keeping orientation, ICC profiles, and dimensions.
+- **SMB Recycle Bin Safety & Async Background Tasks**: Windows Trash now uses COM `IFileOperation` + `SHQueryRecycleBinW` volume checks, disabling Trash on SMB/no-Recycle-Bin drives with a one-click **Move to Quarantine (Safe)** fallback; batch EXIF (with confirmation & `.bak` status), delete, quarantine, and CSV/JSON manifest exports run inside a cancellable progress `BackgroundTask`.
+- **Read-Only GPS Map in Metadata & Unified 1.5 s Scroll Guards**: Expanding **GPS & Location** under **Metadata** now shows a read-only map preview (5 styles, recenter `◎`, Copy Coords, plus video GPS fallback); all embedded maps share the click or 1.5 s dwell wheel-zoom guard.
+- **Studio Unification & Core Hardening**: Removed legacy duplicate watermark/frame modals in favor of the top-level **Frames & Marks** tab; fixed 5-ROI sharpness clamping, `UnionFind` drift chains, 3×3 tiled LSB sampling, QuickTime non-FullBox `meta` / `tkhd` rotation, ±180° antimeridian wrapping, API concurrency limits, and clean shutdown via `unblock()`.
+- **UI/UX & Bilingual Polish**: Renamed `2-Col` to `Waterfall`, added subfolder labels on cross-folder/colliding groups, protected manually starred photos during cleanup, added HD Compare Retry + two-row footers for 1080 px safety, `−`/`+` zoom cues, video-skipping Lightbox navigation, single-line `bar_row` ellipsis, `Esc` modal dismissal, non-persistent CLI theme/lang flags, and missing English i18n keys.
 
 > **Note**: Formerly *Exif Studio*, now renamed to **Lumina EXIF** (`for404cat/lumina-exif`). The Cargo package, executable name, and config/cache directory remain `exif-studio` for backward compatibility.
 
@@ -85,8 +85,8 @@ Every archive ships with a matching `.sha256` file; the combined list is in `SHA
 - Single-photo and multi-select batch editing for artist, copyright, description, software, user comment, camera make/model, lens make/model, focal length, 35 mm equivalent, capture time and GPS; creates `.bak` backups by default.
 - **Multi-threaded Rust batch EXIF writer**: parallelized across CPU cores via `std::thread::scope` (4–8× faster on large batches); includes **batch timestamp shift (`±days/hours/minutes/seconds`)** to fix timezone mistakes or multi-camera clock drift while keeping burst intervals.
 - **Privacy scrubbing & manifest export**: one-click GPS strip, one-click full privacy scrub (clears GPS, camera, lens and author tags while preserving orientation), and CSV / JSON manifest export with optional SHA-256 checksums.
-- **Double-confirmed batch deletion**: moves files to the OS Recycle Bin / Trash by default (`SHFileOperationW` on Windows, `gio trash` on Linux, `~/.Trash` on macOS), with an explicit opt-in checkbox for permanent deletion.
-- **Interactive keyless online map picker**: embedded interactive map and full-screen map modal with Nominatim place search and direct `lat, lon` jump. Ships with 5 keyless public tile styles (**Golden Dark**, **ArcGIS Dark Gray**, **ArcGIS Light Gray**, **OSM Standard**, **ArcGIS Satellite**) and local disk caching via native WinHTTP on Windows (auto system proxy) or system `curl` on Unix.
+- **Double-confirmed batch deletion**: moves files to the OS Recycle Bin / Trash by default (`IFileOperation` with volume capability probing on Windows, `gio trash` on Linux, `~/.Trash` on macOS), disables Trash on SMB/no-Recycle-Bin drives with a safe Quarantine option, and gates permanent deletion behind an explicit checkbox.
+- **Interactive keyless online map picker & read-only preview**: **Metadata → GPS & Location** renders a read-only map preview, while single and batch GPS editors embed interactive maps (all inline maps use a 1.5 s dwell / click-to-arm scroll guard) plus a full-screen modal with Nominatim search and direct `lat, lon` jump. Ships with 5 keyless public tile styles (**Golden Dark**, **ArcGIS Dark Gray**, **ArcGIS Light Gray**, **OSM Standard**, **ArcGIS Satellite**) and local disk caching via native WinHTTP on Windows (auto system proxy) or system `curl` on Unix.
 - Damaged, truncated or unsupported images show a short message; the raw error stays in a hover tooltip.
 
 ### Duplicate detection, basic auto-cull and HD compare workspace
@@ -176,7 +176,7 @@ cargo test --all-targets
 
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl+1/2/3` | Browse / Statistics / Duplicates |
+| `Ctrl+1/2/3/4` | Browse / Frames & Marks / Statistics / Duplicates |
 | `Ctrl+O` | Open folder |
 | `Ctrl+W` | Close current tab |
 | `Ctrl+Tab` | Next tab |
