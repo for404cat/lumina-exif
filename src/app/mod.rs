@@ -15,6 +15,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -27,10 +28,7 @@ use crate::cache::CacheStore;
 use crate::catalog::RatingCatalog;
 use crate::details::{self, DetailsService};
 use crate::exif_io;
-use crate::frame_watermark::{
-    self, DualWatermarkFormat, FrameExportOutcome, FrameMetadata, FrameOutputResolution,
-    FrameRenderOptions, FrameStyle,
-};
+use crate::frame_watermark::{FrameExportOutcome, FrameMetadata};
 use crate::i18n::{self, Language};
 use crate::map_picker::{
     self, MapModalAction, MapPickerModal, MapPickerTarget, MapService, MapViewState,
@@ -42,19 +40,20 @@ use crate::scan::{self, ScanMsg};
 use crate::settings::{DuplicatesLayout, Settings, ThemeMode};
 use crate::thumbs::{ImageJob, ImageService};
 use crate::vision::{self, VisionCache, VisionMsg};
-use crate::watermark::{self, Recognition, WatermarkIndex};
+use crate::watermark::WatermarkIndex;
 use crate::widgets;
 
 use self::duplicates::next_candidate_index;
 use self::helpers::{
-    default_collapsed_groups, duplicates_total_pages, entry_key, folder_title, go_duplicates_page,
-    is_previewable, refresh_filter, same_folder,
+    default_collapsed_groups, duplicates_total_pages, entry_key, export_manifest_csv_with_progress,
+    export_manifest_json_with_progress, folder_title, go_duplicates_page, is_previewable,
+    quarantine_files, refresh_filter, same_folder,
 };
 use self::settings::SettingsSection;
 pub use self::tab::ViewTab;
 use self::tab::{
-    DUPLICATES_WATERFALL_CHUNK, DeleteRequest, DetailTab, DuplicateCompare, FolderTab,
-    LightboxState, QuarantineRequest, SCAN_FILTER_INTERVAL,
+    BatchEditDraft, DUPLICATES_WATERFALL_CHUNK, DeleteRequest, DetailTab, DuplicateCompare,
+    FolderTab, LightboxState, QuarantineRequest, SCAN_FILTER_INTERVAL,
 };
 
 pub(super) const THUMB_SIZE: u32 = 112;
@@ -86,71 +85,57 @@ pub(super) struct Toast {
     pub created: Instant,
 }
 
-pub(super) struct WatermarkDialog {
-    pub tab_id: u64,
-    pub path: PathBuf,
-    pub folder: String,
-    pub output_path: Option<PathBuf>,
-    pub text: String,
-    pub passphrase: String,
-    pub busy: bool,
-    pub receiver: Option<Receiver<Result<WatermarkOutcome, String>>>,
-    pub message: Option<(bool, String)>,
-    pub extracted: Option<String>,
-}
-
-impl WatermarkDialog {
-    pub fn new(tab_id: u64, path: PathBuf, folder: String) -> Self {
-        Self {
-            tab_id,
-            path,
-            folder,
-            output_path: None,
-            text: String::new(),
-            passphrase: String::new(),
-            busy: false,
-            receiver: None,
-            message: None,
-            extracted: None,
-        }
-    }
-}
-
-pub(super) enum WatermarkOutcome {
-    Embedded(watermark::EmbedOutcome),
-    Extracted(Option<Recognition>),
-}
-
 pub(super) struct FrameExportReport {
     pub exported: Vec<FrameExportOutcome>,
     pub failed: usize,
     pub last_error: Option<String>,
 }
 
-pub(super) struct FrameWatermarkDialog {
+#[derive(Clone)]
+pub(super) struct PendingBatchExif {
     pub tab_id: u64,
-    pub targets: Vec<PathBuf>,
-    pub primary_path: PathBuf,
-    pub meta: FrameMetadata,
-    pub folder: String,
-    pub style: FrameStyle,
-    pub show_lens: bool,
-    pub show_date: bool,
-    pub custom_tagline: String,
-    pub only_private_logo: bool,
-    pub output_resolution: FrameOutputResolution,
-    pub embed_invisible: bool,
-    pub dual_format: DualWatermarkFormat,
-    pub invisible_text: String,
-    pub invisible_passphrase: String,
-    pub preview_dirty: bool,
-    pub preview_busy: bool,
-    pub preview_rx: Option<Receiver<Result<egui::ColorImage, String>>>,
-    pub preview_texture: Option<egui::TextureHandle>,
-    pub export_busy: bool,
-    pub export_rx: Option<Receiver<FrameExportReport>>,
-    pub message: Option<(bool, String)>,
-    pub last_output: Option<PathBuf>,
+    pub paths: Vec<PathBuf>,
+    pub draft: BatchEditDraft,
+    pub summary_title: String,
+    pub summary_detail: String,
+}
+
+enum BackgroundTaskOutcome {
+    BatchExif {
+        tab_id: u64,
+        ok_paths: Vec<PathBuf>,
+        failed: Vec<(PathBuf, String)>,
+        cancelled: bool,
+        elapsed: Duration,
+    },
+    Delete {
+        tab_id: u64,
+        permanent: bool,
+        deleted: Vec<PathBuf>,
+        failed: Vec<(PathBuf, String)>,
+        cancelled: bool,
+    },
+    Quarantine {
+        tab_id: u64,
+        moved: Vec<PathBuf>,
+        failed: Vec<(PathBuf, String)>,
+        dest_dir: PathBuf,
+        cancelled: bool,
+    },
+    ManifestExport {
+        output: PathBuf,
+        result: Result<usize, String>,
+        cancelled: bool,
+    },
+}
+
+pub(super) struct BackgroundTask {
+    pub title: String,
+    pub total: usize,
+    pub done: Arc<AtomicUsize>,
+    pub cancel: Arc<AtomicBool>,
+    rx: Receiver<BackgroundTaskOutcome>,
+    pub started: Instant,
 }
 
 #[derive(Default)]
@@ -166,7 +151,9 @@ pub(super) struct PreviewState {
 pub(super) enum TabAction {
     Select(PathBuf),
     Rescan,
+    ToggleRecursive,
     Close,
+    CloseApp,
 }
 
 pub(super) struct PendingAction {
@@ -178,8 +165,9 @@ type FolderPicker = Pin<Box<dyn Future<Output = Option<Vec<rfd::FileHandle>>> + 
 
 #[derive(Default)]
 pub struct LaunchOptions {
-    pub initial: Option<PathBuf>,
+    pub initial_paths: Vec<PathBuf>,
     pub initial_view: Option<ViewTab>,
+    pub initial_settings: Option<Settings>,
     pub theme_override: Option<ThemeMode>,
     pub lang_override: Option<Language>,
     pub open_settings: bool,
@@ -215,16 +203,22 @@ pub struct ExifStudioApp {
     pub(super) meta_cache: Arc<MetadataCache>,
     pub(super) settings: Settings,
     pub(super) settings_draft: Settings,
+    cli_theme_override: Option<ThemeMode>,
+    cli_lang_override: Option<Language>,
+    persisted_theme: ThemeMode,
+    persisted_lang: Language,
+    allow_close: bool,
+    pending_close_viewport: bool,
     settings_section: SettingsSection,
     pub(super) settings_brand_keyword: String,
     pub(super) show_settings: bool,
-    pub(super) watermark_dialog: Option<WatermarkDialog>,
-    pub(super) frame_dialog: Option<FrameWatermarkDialog>,
     studio: studio::StudioState,
     pub(super) show_onboarding_guide: bool,
     pub(super) pending_open_video: Option<PathBuf>,
     pub(super) pending_quarantine: Option<QuarantineRequest>,
     pub(super) pending_delete: Option<DeleteRequest>,
+    pub(super) pending_batch_exif: Option<PendingBatchExif>,
+    pub(super) bg_task: Option<BackgroundTask>,
     pending_date_session: Option<(u64, tab::DateScopeFilter)>,
     pub(super) map_service: MapService,
     pub(super) map_modal: Option<MapPickerModal>,
@@ -248,8 +242,9 @@ impl ExifStudioApp {
         Self::with_options(
             cc,
             LaunchOptions {
-                initial,
+                initial_paths: initial.into_iter().collect(),
                 initial_view: open_stats.then_some(ViewTab::Stats),
+                initial_settings: None,
                 theme_override: None,
                 lang_override: None,
                 open_settings: false,
@@ -260,7 +255,11 @@ impl ExifStudioApp {
 
     pub fn with_options(cc: &eframe::CreationContext<'_>, options: LaunchOptions) -> Self {
         install_fonts(&cc.egui_ctx);
-        let mut settings = Settings::load();
+        let mut settings = options.initial_settings.unwrap_or_else(Settings::load);
+        let persisted_theme = settings.theme;
+        let persisted_lang = settings.language;
+        let cli_theme_override = options.theme_override;
+        let cli_lang_override = options.lang_override;
         if let Some(theme) = options.theme_override {
             settings.theme = theme;
         }
@@ -284,7 +283,8 @@ impl ExifStudioApp {
         let annotations_seen_rev = annotations.revision();
         let watermark_index = WatermarkIndex::load();
         let vision_cache = Arc::new(VisionCache::load(vision_cache_path(&cache_root)));
-        let show_onboarding_guide = settings.last_seen_guide_version != env!("CARGO_PKG_VERSION");
+        let show_onboarding_guide =
+            !options.open_settings && settings.last_seen_guide_version != env!("CARGO_PKG_VERSION");
         let studio = studio::StudioState::from_settings(&settings);
         let mut app = Self {
             tabs: Vec::new(),
@@ -299,7 +299,7 @@ impl ExifStudioApp {
             watermark_index,
             vision_cache,
             thumbs: ImageService::new("exif-thumbnails", workers, cache.clone()),
-            previews: ImageService::new("exif-preview", 1, cache.clone()),
+            previews: ImageService::new_coalescing("exif-preview", cache.clone()),
             compare_loader: ImageService::new("exif-compare-hd", 2, cache.clone()),
             thumb_textures: HashMap::new(),
             thumb_ready: VecDeque::new(),
@@ -315,16 +315,22 @@ impl ExifStudioApp {
             meta_cache,
             settings,
             settings_draft,
+            cli_theme_override,
+            cli_lang_override,
+            persisted_theme,
+            persisted_lang,
+            allow_close: false,
+            pending_close_viewport: false,
             settings_section: SettingsSection::General,
             settings_brand_keyword: String::new(),
             show_settings: false,
-            watermark_dialog: None,
-            frame_dialog: None,
             studio,
             show_onboarding_guide,
             pending_open_video: None,
             pending_quarantine: None,
             pending_delete: None,
+            pending_batch_exif: None,
+            bg_task: None,
             pending_date_session: None,
             map_service,
             map_modal: None,
@@ -339,13 +345,13 @@ impl ExifStudioApp {
             api_last_publish: Instant::now(),
         };
 
-        if let Some(path) = options.initial {
+        for path in options.initial_paths {
             app.open_path(path);
         }
         if app.settings.api_enabled {
             if app.settings.api_token.is_empty() {
                 app.settings.ensure_api_token();
-                app.settings.save();
+                app.save_settings();
             }
             if let Err(error) = app.restart_api() {
                 app.set_toast(
@@ -365,6 +371,17 @@ impl ExifStudioApp {
             }
         }
         app
+    }
+
+    pub(super) fn save_settings(&self) {
+        let mut to_save = self.settings.clone();
+        if self.cli_theme_override.is_some() {
+            to_save.theme = self.persisted_theme;
+        }
+        if self.cli_lang_override.is_some() {
+            to_save.language = self.persisted_lang;
+        }
+        to_save.save();
     }
 
     pub(super) fn request_compare_hd(&mut self, key: u64, path: PathBuf, orientation: u16) {
@@ -387,6 +404,17 @@ impl ExifStudioApp {
 
     fn open_path(&mut self, path: PathBuf) {
         let path = std::path::absolute(&path).unwrap_or(path);
+        if !path.exists() {
+            self.set_toast(
+                ToastKind::Error,
+                format!(
+                    "{}{}",
+                    i18n::tr("路径不存在：", "Path does not exist: "),
+                    path.display()
+                ),
+            );
+            return;
+        }
         let extension = path
             .extension()
             .map(|value| value.to_string_lossy().to_lowercase())
@@ -708,14 +736,29 @@ impl ExifStudioApp {
     fn perform_action_at(&mut self, index: usize, action: TabAction) {
         match action {
             TabAction::Close => self.close_tab(index),
+            TabAction::CloseApp => {
+                self.allow_close = true;
+                self.pending_close_viewport = true;
+            }
             TabAction::Rescan => {
                 let _ = self.with_tab_mut(index, |app, is_active, tab| {
                     let select = tab.selected.clone();
                     app.scan_tab(tab, is_active, select);
                 });
             }
+            TabAction::ToggleRecursive => {
+                let _ = self.with_tab_mut(index, |app, is_active, tab| {
+                    tab.recursive = !tab.recursive;
+                    tab.details = None;
+                    tab.details_request = None;
+                    let select = tab.selected.clone();
+                    app.scan_tab(tab, is_active, select);
+                });
+            }
             TabAction::Select(path) => {
                 let _ = self.with_tab_mut(index, |app, is_active, tab| {
+                    tab.details = None;
+                    tab.details_request = None;
                     app.load_selection(tab, &path, is_active);
                 });
             }
@@ -747,6 +790,11 @@ impl ExifStudioApp {
         if self.tabs.is_empty() {
             self.active = None;
             self.preview = PreviewState::default();
+            self.studio.clear_preview_state();
+            self.compare_pending.clear();
+            self.compare_failed.clear();
+            self.compare_textures.clear();
+            self.compare_lru.clear();
         } else if self.active == Some(index) {
             let next = index.min(self.tabs.len() - 1);
             self.active = Some(next);
@@ -811,6 +859,37 @@ impl ExifStudioApp {
         }
     }
 
+    pub(super) fn step_filtered_image_selection(
+        &mut self,
+        tab: &mut FolderTab,
+        delta: isize,
+    ) -> bool {
+        if tab.filtered.is_empty() || delta == 0 {
+            return false;
+        }
+        let step = if delta > 0 { 1isize } else { -1isize };
+        let current_pos = tab
+            .selected
+            .as_ref()
+            .and_then(|sel| {
+                tab.filtered
+                    .iter()
+                    .position(|&idx| &tab.entries[idx].path == sel)
+            })
+            .unwrap_or(0) as isize;
+        let mut pos = current_pos + step;
+        while pos >= 0 && (pos as usize) < tab.filtered.len() {
+            let entry_idx = tab.filtered[pos as usize];
+            if tab.entries[entry_idx].kind == MediaKind::Image {
+                let path = tab.entries[entry_idx].path.clone();
+                self.load_selection(tab, &path, true);
+                return true;
+            }
+            pos += step;
+        }
+        false
+    }
+
     pub(super) fn ensure_details(&mut self, tab: &mut FolderTab, entry: &MediaEntry) {
         if (entry.kind == MediaKind::Video || !is_writable_extension(&entry.ext))
             && tab.detail_tab == DetailTab::Edit
@@ -866,8 +945,13 @@ impl ExifStudioApp {
             .count();
         if analyzable == 0 {
             tab.vision_attempted = true;
-            tab.vision_error =
-                Some("没有可分析的图片（支持 JPEG、PNG、TIFF、WebP、BMP、GIF）".to_string());
+            tab.vision_error = Some(
+                i18n::tr(
+                    "没有可分析的图片（支持 JPEG、PNG、TIFF、WebP、BMP、GIF）",
+                    "No analyzable images (supports JPEG, PNG, TIFF, WebP, BMP, GIF)",
+                )
+                .to_string(),
+            );
             return;
         }
         tab.vision_attempted = true;
@@ -881,7 +965,8 @@ impl ExifStudioApp {
                 tab.vision = Some(handle);
             }
             None => {
-                tab.vision_error = Some("没有可分析的图片".to_string());
+                tab.vision_error =
+                    Some(i18n::tr("没有可分析的图片", "No analyzable images").to_string());
             }
         }
     }
@@ -903,7 +988,13 @@ impl ExifStudioApp {
         tab.vision = None;
         tab.vision_progress = None;
         tab.vision_report = None;
-        tab.vision_error = Some("视觉分析已取消，可随时重新分析".to_string());
+        tab.vision_error = Some(
+            i18n::tr(
+                "视觉分析已取消，可随时重新分析",
+                "Visual analysis cancelled — click Re-analyze anytime",
+            )
+            .to_string(),
+        );
         tab.vision_attempted = true;
         tab.favorites_dirty = true;
         tab.touch_duplicates();
@@ -947,7 +1038,11 @@ impl ExifStudioApp {
                         tab.favorites_dirty = true;
                         tab.touch_duplicates();
                         tab.duplicates_notice = Some((
-                            format!("分析完成 · 共 {group_count} 个相似组"),
+                            if i18n::is_en() {
+                                format!("Analysis complete · {group_count} group(s)")
+                            } else {
+                                format!("分析完成 · 共 {group_count} 个相似组")
+                            },
                             Instant::now(),
                         ));
                         tab.filter_dirty = true;
@@ -963,7 +1058,13 @@ impl ExifStudioApp {
             if finished || disconnected {
                 tab.vision = None;
                 if disconnected && tab.vision_report.is_none() {
-                    tab.vision_error = Some("视觉分析线程意外结束".to_string());
+                    tab.vision_error = Some(
+                        i18n::tr(
+                            "视觉分析线程意外结束",
+                            "Visual analysis worker terminated unexpectedly",
+                        )
+                        .to_string(),
+                    );
                 }
             }
         }
@@ -981,8 +1082,13 @@ impl ExifStudioApp {
         };
         if entry.kind == MediaKind::Video {
             if !crate::model::is_video_extension(&entry.ext) {
-                self.preview.error =
-                    Some("此视频容器暂不支持生成封面，仍可查看容器元数据。".to_string());
+                self.preview.error = Some(
+                    i18n::tr(
+                        "此视频容器暂不支持生成封面，仍可查看容器元数据。",
+                        "Video poster generation is unsupported for this container; metadata is still available.",
+                    )
+                    .to_string(),
+                );
                 return;
             }
             self.preview.loading = true;
@@ -995,7 +1101,13 @@ impl ExifStudioApp {
             return;
         }
         if !is_previewable(&entry.ext) {
-            self.preview.error = Some("此格式暂不支持内置预览，但 EXIF 信息仍可查看。".to_string());
+            self.preview.error = Some(
+                i18n::tr(
+                    "此格式暂不支持内置预览，但 EXIF 信息仍可查看。",
+                    "Built-in preview is unsupported for this format; EXIF metadata is still readable.",
+                )
+                .to_string(),
+            );
             return;
         }
         let orientation = entry
@@ -1020,7 +1132,12 @@ impl ExifStudioApp {
             return;
         };
         let path = details.path.clone();
-        let outcome = match exif_io::save_edits(&path, &fields, self.settings.backup) {
+        let outcome = match exif_io::save_edits_with_baseline(
+            &path,
+            &fields,
+            details.original.as_ref(),
+            self.settings.backup,
+        ) {
             Ok(outcome) => outcome,
             Err(error) => {
                 if let Some(details) = tab.details.as_mut() {
@@ -1063,7 +1180,11 @@ impl ExifStudioApp {
             }
             None => i18n::tr("已写入文件", "Saved").to_string(),
         });
-        tab.set_single_selection(path);
+        tab.set_single_selection(path.clone());
+        if self.studio.primary_path.as_deref() == Some(path.as_path()) {
+            self.studio.meta = Some(FrameMetadata::from_entry(&new_entry));
+            self.studio.preview_dirty = true;
+        }
         tab.details_request = None;
         tab.details = Some(new_details);
         tab.detail_tab = DetailTab::Edit;
@@ -1089,7 +1210,10 @@ impl ExifStudioApp {
         if tab.edit_is_dirty() {
             self.set_toast(
                 ToastKind::Info,
-                "存在未保存的修改，请先保存或撤销后再重新读取。",
+                i18n::tr(
+                    "存在未保存的修改，请先保存或撤销后再重新读取。",
+                    "Unsaved edits exist — save or revert before reloading.",
+                ),
             );
             return;
         }
@@ -1110,6 +1234,10 @@ impl ExifStudioApp {
                 .total_bytes
                 .saturating_sub(old_entry.size)
                 .saturating_add(new_entry.size);
+        }
+        if self.studio.primary_path.as_deref() == Some(path.as_path()) {
+            self.studio.meta = Some(FrameMetadata::from_entry(&new_entry));
+            self.studio.preview_dirty = true;
         }
         tab.details_request = None;
         tab.details = Some(details::build_details(&new_entry));
@@ -1200,20 +1328,27 @@ impl ExifStudioApp {
                         tab.scan_discovered = count;
                     }
                     ScanMsg::Entries(batch) => {
-                        tab.scan_done += batch.len();
-                        for entry in &batch {
+                        let filtered_batch: Vec<MediaEntry> = if let Some(scope) = tab.date_filter {
+                            batch.into_iter().filter(|e| scope.matches(e)).collect()
+                        } else {
+                            batch
+                        };
+                        tab.scan_done += filtered_batch.len();
+                        for entry in &filtered_batch {
                             if entry.kind == MediaKind::Image {
                                 tab.image_count += 1;
                             }
                             tab.total_bytes = tab.total_bytes.saturating_add(entry.size);
                         }
-                        tab.entries.extend(batch);
-                        tab.filter_dirty = true;
-                        tab.favorites_dirty = true;
-                        tab.folder_groups_dirty = true;
-                        tab.entry_index_dirty = true;
-                        tab.stats_dirty = true;
-                        api_changed = true;
+                        if !filtered_batch.is_empty() {
+                            tab.entries.extend(filtered_batch);
+                            tab.filter_dirty = true;
+                            tab.favorites_dirty = true;
+                            tab.folder_groups_dirty = true;
+                            tab.entry_index_dirty = true;
+                            tab.stats_dirty = true;
+                            api_changed = true;
+                        }
                     }
                     ScanMsg::Finished {
                         total: count,
@@ -1233,7 +1368,13 @@ impl ExifStudioApp {
                 }
             }
             if disconnected && !finished && failure.is_none() {
-                failure = Some("扫描线程意外结束".to_string());
+                failure = Some(
+                    i18n::tr(
+                        "扫描线程意外结束",
+                        "Folder scan worker terminated unexpectedly",
+                    )
+                    .to_string(),
+                );
             }
             if finished || failure.is_some() {
                 tab.scan = None;
@@ -1433,6 +1574,7 @@ impl ExifStudioApp {
             return;
         }
         let typing = ctx.egui_wants_keyboard_input();
+        let popup_open = egui::Popup::is_any_open(ctx);
 
         let rescan = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F5));
         let close =
@@ -1441,6 +1583,7 @@ impl ExifStudioApp {
         let next_tab =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Tab));
         let select_all = !typing
+            && !popup_open
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::A));
 
         let views = [
@@ -1472,8 +1615,9 @@ impl ExifStudioApp {
             }
         }
 
-        // 沉浸式查重对比工作台键盘与鼠标侧键快捷键（←/→ 切候选图、[/] 切组、0 复原缩放、Esc / Alt+← / 鼠标侧键返回列表）
+        // 沉浸式查重对比 / 浏览与画框工坊 / 查重分页翻页键（弹出菜单打开时不抢键盘）
         if !typing
+            && !popup_open
             && self
                 .tabs
                 .get(index)
@@ -1532,11 +1676,8 @@ impl ExifStudioApp {
                     }
                 }
             }
-            return;
-        }
-
-        // 浏览与画框工坊视图共享左侧缩略图栏与键盘导航（含 Ctrl+A 全选当前筛选结果）
-        if !typing
+        } else if !typing
+            && !popup_open
             && self
                 .tabs
                 .get(index)
@@ -1592,12 +1733,20 @@ impl ExifStudioApp {
                 tab.favorites_dirty = true;
             }
             if select_all && let Some(tab) = self.tabs.get_mut(index) {
-                tab.select_all_filtered();
+                if tab.edit_is_dirty() {
+                    self.set_toast(
+                        ToastKind::Info,
+                        i18n::tr(
+                            "当前有未保存的单图修改，请先保存或撤销后再全选",
+                            "Save or revert your unsaved edits before selecting all",
+                        ),
+                    );
+                } else {
+                    tab.select_all_filtered();
+                }
             }
-        }
-
-        // 查重分页翻页键
-        if let Some(tab) = self.tabs.get_mut(index)
+        } else if !popup_open
+            && let Some(tab) = self.tabs.get_mut(index)
             && tab.view == ViewTab::Duplicates
             && tab.duplicate_compare.is_none()
             && self.settings.duplicates_layout == DuplicatesLayout::Paged
@@ -1636,7 +1785,7 @@ impl ExifStudioApp {
         }
         if save {
             let _ = self.with_tab_mut(index, |app, _is_active, tab| {
-                if tab.view == ViewTab::Browse && tab.edit_is_dirty() {
+                if tab.view == ViewTab::Browse && !tab.is_multi_selected() && tab.edit_is_dirty() {
                     app.save_selected(tab);
                 }
             });
@@ -1670,17 +1819,19 @@ impl ExifStudioApp {
             .and_then(|i| self.tabs.get(i))
             .is_some_and(|t| t.lightbox.is_some());
         self.show_settings
-            || self.watermark_dialog.is_some()
-            || self.frame_dialog.is_some()
+            || self.show_onboarding_guide
             || self.pending_action.is_some()
             || self.pending_open_video.is_some()
             || self.pending_quarantine.is_some()
             || self.pending_delete.is_some()
+            || self.pending_batch_exif.is_some()
+            || self.bg_task.is_some()
             || self.map_modal.is_some()
             || lightbox_open
     }
 
     pub(super) fn open_map_picker(&mut self, target: MapPickerTarget, initial: MapViewState) {
+        self.map_service.cancel_search();
         self.map_modal_seq = self.map_modal_seq.wrapping_add(1);
         let mut state = initial;
         state.search_hits.clear();
@@ -1694,12 +1845,12 @@ impl ExifStudioApp {
     }
 
     fn handle_modal_back_shortcuts(&mut self, ctx: &egui::Context) {
-        // Lightbox 与 MapPickerModal 各自在组件内部处理返回；这里覆盖普通全屏/弹窗模态框的 Alt+← 与鼠标侧键后退
+        // Lightbox 与 MapPickerModal 各自在组件内部处理返回；后台进度弹窗期间不吞后退键直接关闭
         let lightbox_open = self
             .active
             .and_then(|i| self.tabs.get(i))
             .is_some_and(|t| t.lightbox.is_some());
-        if self.map_modal.is_some() || lightbox_open {
+        if self.map_modal.is_some() || lightbox_open || self.bg_task.is_some() {
             return;
         }
         let back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft))
@@ -1707,7 +1858,9 @@ impl ExifStudioApp {
         if !back {
             return;
         }
-        if self.pending_delete.is_some() {
+        if self.pending_batch_exif.is_some() {
+            self.pending_batch_exif = None;
+        } else if self.pending_delete.is_some() {
             self.pending_delete = None;
         } else if self.pending_quarantine.is_some() {
             self.pending_quarantine = None;
@@ -1715,10 +1868,6 @@ impl ExifStudioApp {
             self.pending_open_video = None;
         } else if self.pending_action.is_some() {
             self.pending_action = None;
-        } else if self.frame_dialog.is_some() {
-            self.frame_dialog = None;
-        } else if self.watermark_dialog.is_some() {
-            self.watermark_dialog = None;
         } else if self.show_settings {
             self.show_settings = false;
         }
@@ -1728,11 +1877,19 @@ impl ExifStudioApp {
         self.cache.clear_files();
         self.meta_cache.clear();
         self.vision_cache.clear();
+        self.map_service.clear_cache();
+        self.studio.clear_preview_state();
         for tab in &mut self.tabs {
             tab.vision = None;
             tab.vision_report = None;
             tab.vision_progress = None;
-            tab.vision_error = Some("视觉缓存已清理，点击「重新分析」可重新计算".to_string());
+            tab.vision_error = Some(
+                i18n::tr(
+                    "视觉缓存已清理，点击「重新分析」可重新计算",
+                    "Visual cache cleared — click Re-analyze to recompute",
+                )
+                .to_string(),
+            );
             tab.vision_attempted = true;
             tab.duplicate_focused = None;
             tab.duplicate_compare = None;
@@ -1753,7 +1910,7 @@ impl ExifStudioApp {
     fn recreate_image_services(&mut self) {
         self.thumbs =
             ImageService::new("exif-thumbnails", image_worker_count(), self.cache.clone());
-        self.previews = ImageService::new("exif-preview", 1, self.cache.clone());
+        self.previews = ImageService::new_coalescing("exif-preview", self.cache.clone());
         self.compare_loader = ImageService::new("exif-compare-hd", 2, self.cache.clone());
         self.thumb_pending.clear();
         self.thumb_failed.clear();
@@ -1773,7 +1930,7 @@ impl ExifStudioApp {
         }
         if self.settings.api_token.is_empty() {
             self.settings.ensure_api_token();
-            self.settings.save();
+            self.save_settings();
         }
         match ApiServer::start(
             self.settings.api_port,
@@ -1853,14 +2010,23 @@ impl ExifStudioApp {
         {
             self.set_toast(
                 ToastKind::Error,
-                "仍有扫描或视觉分析在进行，请等待结束后再更改缓存目录。",
+                i18n::tr(
+                    "仍有扫描或视觉分析在进行，请等待结束后再更改缓存目录。",
+                    "Wait for active scans or visual analysis to finish before changing the cache directory.",
+                ),
             );
             return;
         }
         if cache_dir_changed {
             let root = next.cache_dir();
             if let Err(error) = std::fs::create_dir_all(&root) {
-                self.set_toast(ToastKind::Error, format!("无法创建缓存目录：{error}"));
+                self.set_toast(
+                    ToastKind::Error,
+                    format!(
+                        "{}{error}",
+                        i18n::tr("无法创建缓存目录：", "Failed to create cache directory: ")
+                    ),
+                );
                 return;
             }
             self.meta_cache.save();
@@ -1881,9 +2047,18 @@ impl ExifStudioApp {
             || previous.api_token != next.api_token;
         let api_retry = next.api_enabled && self.api_server.is_none();
 
+        if previous.theme != next.theme {
+            self.cli_theme_override = None;
+            self.persisted_theme = next.theme;
+        }
+        if previous.language != next.language {
+            self.cli_lang_override = None;
+            self.persisted_lang = next.language;
+        }
         self.settings = next.clone();
         self.settings_draft = next;
-        self.settings.save();
+        self.save_settings();
+        self.studio.sync_from_settings(&self.settings);
         self.api_dirty = true;
 
         if previous.theme != self.settings.theme {
@@ -1972,506 +2147,6 @@ impl ExifStudioApp {
         );
     }
 
-    pub(super) fn start_watermark_embed(&mut self) {
-        let Some(dialog) = self.watermark_dialog.as_mut() else {
-            return;
-        };
-        if dialog.busy {
-            return;
-        }
-        let folder = match watermark::validate_folder_name(&dialog.folder) {
-            Ok(folder) => folder,
-            Err(error) => {
-                dialog.message = Some((false, error));
-                return;
-            }
-        };
-        let source = dialog.path.clone();
-        let output = match watermark::default_output_path(&source, &folder) {
-            Ok(path) => path,
-            Err(error) => {
-                dialog.message = Some((false, error));
-                return;
-            }
-        };
-        dialog.folder = folder.clone();
-        if self.settings.watermark_folder != folder {
-            self.settings.watermark_folder = folder.clone();
-            self.settings_draft.watermark_folder = folder;
-            self.settings.save();
-        }
-        let text = dialog.text.clone();
-        let passphrase = dialog.passphrase.clone();
-        let robust = self.settings.watermark_robust;
-        let (tx, rx) = mpsc::channel();
-        dialog.busy = true;
-        dialog.receiver = Some(rx);
-        dialog.message = None;
-        dialog.extracted = None;
-        std::thread::Builder::new()
-            .name("exif-watermark-embed".to_string())
-            .spawn(move || {
-                let result =
-                    watermark::embed_with_options(&source, &output, &text, &passphrase, robust)
-                        .map(WatermarkOutcome::Embedded);
-                let _ = tx.send(result);
-            })
-            .expect("无法启动水印线程");
-    }
-
-    pub(super) fn start_watermark_extract(&mut self) {
-        let Some(dialog) = self.watermark_dialog.as_mut() else {
-            return;
-        };
-        if dialog.busy {
-            return;
-        }
-        let path = dialog.path.clone();
-        let passphrase = dialog.passphrase.clone();
-        let records = self.watermark_index.records().to_vec();
-        let (tx, rx) = mpsc::channel();
-        dialog.busy = true;
-        dialog.receiver = Some(rx);
-        dialog.message = None;
-        dialog.extracted = None;
-        std::thread::Builder::new()
-            .name("exif-watermark-extract".to_string())
-            .spawn(move || {
-                let result = watermark::recognize(&path, &passphrase, &records)
-                    .map(WatermarkOutcome::Extracted);
-                let _ = tx.send(result);
-            })
-            .expect("无法启动水印线程");
-    }
-
-    fn poll_watermark(&mut self, ctx: &egui::Context) {
-        let mut result = None;
-        let mut disconnected = false;
-        if let Some(dialog) = self.watermark_dialog.as_mut()
-            && let Some(receiver) = dialog.receiver.as_ref()
-        {
-            match receiver.try_recv() {
-                Ok(value) => result = Some(value),
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => disconnected = true,
-            }
-            dialog.busy = false;
-            dialog.receiver = None;
-        }
-        if disconnected {
-            if let Some(dialog) = self.watermark_dialog.as_mut() {
-                dialog.message = Some((false, "水印任务意外结束".to_string()));
-            }
-            ctx.request_repaint();
-            return;
-        }
-        let Some(result) = result else {
-            return;
-        };
-        let mut embedded = None;
-        let mut record = None;
-        if let Some(dialog) = self.watermark_dialog.as_mut() {
-            match result {
-                Ok(WatermarkOutcome::Embedded(outcome)) => {
-                    let path = outcome.path.clone();
-                    dialog.path = path.clone();
-                    dialog.output_path = Some(path.clone());
-                    dialog.message = Some((
-                        true,
-                        if outcome.metadata_copied {
-                            i18n::tr("水印副本已生成", "Watermarked copy created").to_string()
-                        } else {
-                            i18n::tr(
-                                "水印副本已生成（原文件没有可复制的 EXIF）",
-                                "Watermarked copy created (no EXIF metadata to copy)",
-                            )
-                            .to_string()
-                        },
-                    ));
-                    dialog.extracted = None;
-                    embedded = Some((dialog.tab_id, path));
-                    record = Some(outcome.record);
-                }
-                Ok(WatermarkOutcome::Extracted(Some(Recognition::Embedded(text)))) => {
-                    dialog.message = Some((
-                        true,
-                        i18n::tr(
-                            "已直接还原隐写水印（支持原图/任意裁剪/局部遮挡）",
-                            "Extracted embedded watermark (lossless / cropped / occluded)",
-                        )
-                        .to_string(),
-                    ));
-                    dialog.extracted = Some(text);
-                }
-                Ok(WatermarkOutcome::Extracted(Some(Recognition::Visual(text)))) => {
-                    dialog.message = Some((
-                        true,
-                        i18n::tr(
-                            "已通过多尺度视觉指纹溯源（适用于裁切/调色/滤镜/镜像/二创/重压）",
-                            "Matched via multi-scale visual index (crop / color-grade / mirror / remix / JPEG)",
-                        )
-                        .to_string(),
-                    ));
-                    dialog.extracted = Some(text);
-                }
-                Ok(WatermarkOutcome::Extracted(None)) => {
-                    dialog.message = Some((
-                        false,
-                        i18n::tr(
-                            "未检测到水印（或口令不正确）",
-                            "No watermark detected (or incorrect passphrase)",
-                        )
-                        .to_string(),
-                    ));
-                    dialog.extracted = None;
-                }
-                Err(error) => {
-                    dialog.message = Some((false, error));
-                    dialog.extracted = None;
-                }
-            }
-        }
-        if let Some(record) = record {
-            self.watermark_index.add(record);
-            self.watermark_index.save();
-        }
-        if let Some((tab_id, path)) = embedded {
-            self.register_watermark_output(tab_id, &path);
-        }
-        ctx.request_repaint();
-    }
-
-    pub(super) fn open_frame_dialog(&mut self, tab: &FolderTab, targets: Vec<PathBuf>) {
-        let Some(primary_path) = targets.first().cloned() else {
-            return;
-        };
-        let meta = tab
-            .entry_by_path(&primary_path)
-            .map(FrameMetadata::from_entry)
-            .unwrap_or_else(|| FrameMetadata::from_path(&primary_path));
-        self.frame_dialog = Some(FrameWatermarkDialog {
-            tab_id: tab.id,
-            targets,
-            primary_path,
-            meta,
-            folder: self.settings.frame_folder.clone(),
-            style: self.settings.frame_style,
-            show_lens: true,
-            show_date: true,
-            custom_tagline: String::new(),
-            only_private_logo: self.settings.frame_logo.only_private_logo,
-            output_resolution: FrameOutputResolution::Original,
-            embed_invisible: false,
-            dual_format: DualWatermarkFormat::LightJpeg,
-            invisible_text: String::new(),
-            invisible_passphrase: String::new(),
-            preview_dirty: true,
-            preview_busy: false,
-            preview_rx: None,
-            preview_texture: None,
-            export_busy: false,
-            export_rx: None,
-            message: None,
-            last_output: None,
-        });
-    }
-
-    pub(super) fn start_frame_preview(&mut self) {
-        let logo_base = self.settings.frame_logo.clone();
-        let Some(dialog) = self.frame_dialog.as_mut() else {
-            return;
-        };
-        if dialog.preview_busy {
-            return;
-        }
-        dialog.preview_dirty = false;
-        dialog.preview_busy = true;
-        let source = dialog.primary_path.clone();
-        let meta = dialog.meta.clone();
-        let mut logo = logo_base;
-        logo.only_private_logo = dialog.only_private_logo;
-        let opts = FrameRenderOptions {
-            style: dialog.style,
-            show_lens: dialog.show_lens,
-            show_date: dialog.show_date,
-            custom_tagline: dialog.custom_tagline.clone(),
-            logo,
-            ..FrameRenderOptions::default()
-        };
-        let (tx, rx) = mpsc::channel();
-        dialog.preview_rx = Some(rx);
-        std::thread::Builder::new()
-            .name("exif-frame-preview".to_string())
-            .spawn(move || {
-                let res = frame_watermark::render_preview(&source, &meta, &opts, 900).map(|rgba| {
-                    let size = [rgba.width() as usize, rgba.height() as usize];
-                    egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
-                });
-                let _ = tx.send(res);
-            })
-            .expect("无法启动画框预览线程");
-    }
-
-    pub(super) fn start_frame_export(&mut self, batch: bool) {
-        let logo_base = self.settings.frame_logo.clone();
-        let robust = self.settings.watermark_robust;
-        let batch_threads = self.settings.batch_write_threads;
-        let Some(dialog) = self.frame_dialog.as_mut() else {
-            return;
-        };
-        if dialog.export_busy {
-            return;
-        }
-        let folder = match watermark::validate_folder_name(&dialog.folder) {
-            Ok(f) => f,
-            Err(err) => {
-                dialog.message = Some((false, err));
-                return;
-            }
-        };
-        dialog.folder = folder.clone();
-        let mut settings_dirty = false;
-        if self.settings.frame_folder != folder {
-            self.settings.frame_folder = folder.clone();
-            self.settings_draft.frame_folder = folder.clone();
-            settings_dirty = true;
-        }
-        if self.settings.frame_style != dialog.style {
-            self.settings.frame_style = dialog.style;
-            self.settings_draft.frame_style = dialog.style;
-            settings_dirty = true;
-        }
-        if self.settings.frame_logo.only_private_logo != dialog.only_private_logo {
-            self.settings.frame_logo.only_private_logo = dialog.only_private_logo;
-            self.settings_draft.frame_logo.only_private_logo = dialog.only_private_logo;
-            settings_dirty = true;
-        }
-        if settings_dirty {
-            self.settings.save();
-        }
-
-        let mut logo = logo_base;
-        logo.only_private_logo = dialog.only_private_logo;
-        let opts = FrameRenderOptions {
-            style: dialog.style,
-            show_lens: dialog.show_lens,
-            show_date: dialog.show_date,
-            custom_tagline: dialog.custom_tagline.clone(),
-            logo,
-            output_resolution: dialog.output_resolution,
-            dual_format: dialog.dual_format,
-            embed_invisible_text: if dialog.embed_invisible {
-                dialog.invisible_text.clone()
-            } else {
-                String::new()
-            },
-            embed_invisible_passphrase: if dialog.embed_invisible {
-                dialog.invisible_passphrase.clone()
-            } else {
-                String::new()
-            },
-            embed_robust: robust,
-        };
-        let paths = if batch {
-            dialog.targets.clone()
-        } else {
-            vec![dialog.primary_path.clone()]
-        };
-        let primary_meta = dialog.meta.clone();
-        let (tx, rx) = mpsc::channel();
-        dialog.export_busy = true;
-        dialog.export_rx = Some(rx);
-        dialog.message = None;
-
-        std::thread::Builder::new()
-            .name("exif-frame-export".to_string())
-            .spawn(move || {
-                let workers = if batch_threads > 0 {
-                    batch_threads.clamp(1, 16).min(paths.len()).max(1)
-                } else {
-                    std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
-                        .min(6)
-                        .min(paths.len())
-                        .max(1)
-                };
-                let chunk_size = paths.len().div_ceil(workers);
-                let mut exported = Vec::new();
-                let mut failed = 0usize;
-                let mut last_error = None;
-
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::new();
-                    for chunk in paths.chunks(chunk_size) {
-                        let folder_ref = &folder;
-                        let opts_ref = &opts;
-                        let primary_meta_ref = &primary_meta;
-                        let single_mode = paths.len() == 1;
-                        handles.push(scope.spawn(move || {
-                            let mut ok_list = Vec::new();
-                            let mut fail_count = 0usize;
-                            let mut err_msg = None;
-                            for path in chunk {
-                                let meta = if single_mode {
-                                    primary_meta_ref.clone()
-                                } else {
-                                    FrameMetadata::from_path(path)
-                                };
-                                match frame_watermark::export_framed(
-                                    path, folder_ref, &meta, opts_ref,
-                                ) {
-                                    Ok(out) => ok_list.push(out),
-                                    Err(e) => {
-                                        fail_count += 1;
-                                        err_msg = Some(e);
-                                    }
-                                }
-                            }
-                            (ok_list, fail_count, err_msg)
-                        }));
-                    }
-                    for h in handles {
-                        if let Ok((ok_list, f_cnt, err)) = h.join() {
-                            exported.extend(ok_list);
-                            failed += f_cnt;
-                            if err.is_some() {
-                                last_error = err;
-                            }
-                        }
-                    }
-                });
-
-                let _ = tx.send(FrameExportReport {
-                    exported,
-                    failed,
-                    last_error,
-                });
-            })
-            .expect("无法启动画框导出线程");
-    }
-
-    fn poll_frame_dialog(&mut self, ctx: &egui::Context) {
-        let mut preview_result = None;
-        let mut export_result = None;
-        if let Some(dialog) = self.frame_dialog.as_mut() {
-            if let Some(rx) = dialog.preview_rx.as_ref() {
-                match rx.try_recv() {
-                    Ok(res) => {
-                        preview_result = Some(res);
-                        dialog.preview_busy = false;
-                        dialog.preview_rx = None;
-                    }
-                    Err(TryRecvError::Empty) => {}
-                    Err(TryRecvError::Disconnected) => {
-                        dialog.preview_busy = false;
-                        dialog.preview_rx = None;
-                    }
-                }
-            }
-            if let Some(rx) = dialog.export_rx.as_ref() {
-                match rx.try_recv() {
-                    Ok(res) => {
-                        export_result = Some(res);
-                        dialog.export_busy = false;
-                        dialog.export_rx = None;
-                    }
-                    Err(TryRecvError::Empty) => {}
-                    Err(TryRecvError::Disconnected) => {
-                        dialog.export_busy = false;
-                        dialog.export_rx = None;
-                    }
-                }
-            }
-        }
-
-        if let Some(res) = preview_result {
-            if let Some(dialog) = self.frame_dialog.as_mut() {
-                match res {
-                    Ok(color) => {
-                        dialog.preview_texture = Some(ctx.load_texture(
-                            "frame-watermark-preview",
-                            color,
-                            egui::TextureOptions::LINEAR,
-                        ));
-                    }
-                    Err(err) => {
-                        dialog.message = Some((false, err));
-                    }
-                }
-            }
-            ctx.request_repaint();
-        }
-
-        if let Some(report) = export_result {
-            let mut new_paths = Vec::new();
-            let mut tab_id = 0u64;
-            for item in report.exported {
-                if let Some(rec) = item.invisible_record {
-                    self.watermark_index.add(rec);
-                }
-                new_paths.push(item.path);
-            }
-            self.watermark_index.save();
-            if let Some(dialog) = self.frame_dialog.as_mut() {
-                tab_id = dialog.tab_id;
-                if let Some(first) = new_paths.first() {
-                    dialog.last_output = Some(first.clone());
-                }
-                if report.failed == 0 {
-                    let total_bytes: u64 = new_paths
-                        .iter()
-                        .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-                        .sum();
-                    let size_hint = if total_bytes > 0 {
-                        format!(" ({})", crate::model::format_bytes(total_bytes))
-                    } else {
-                        String::new()
-                    };
-                    dialog.message = Some((
-                        true,
-                        if i18n::is_en() {
-                            format!("Exported {} framed image(s){size_hint}", new_paths.len())
-                        } else {
-                            format!("已成功生成 {} 张画框出图{size_hint}", new_paths.len())
-                        },
-                    ));
-                } else {
-                    dialog.message = Some((
-                        false,
-                        if i18n::is_en() {
-                            format!(
-                                "Exported {}, {} failed ({})",
-                                new_paths.len(),
-                                report.failed,
-                                report.last_error.unwrap_or_default()
-                            )
-                        } else {
-                            format!(
-                                "成功 {} 张，失败 {} 张（{}）",
-                                new_paths.len(),
-                                report.failed,
-                                report.last_error.unwrap_or_default()
-                            )
-                        },
-                    ));
-                }
-            }
-            for p in &new_paths {
-                self.register_watermark_output(tab_id, p);
-            }
-            ctx.request_repaint();
-        }
-
-        let need_preview = self
-            .frame_dialog
-            .as_ref()
-            .is_some_and(|d| d.preview_dirty && !d.preview_busy);
-        if need_preview {
-            self.start_frame_preview();
-        }
-    }
-
     pub(super) fn run_basic_auto_cull(&mut self, tab: &FolderTab) {
         let Some(report) = tab.vision_report.as_ref() else {
             self.set_toast(
@@ -2513,7 +2188,562 @@ impl ExifStudioApp {
         );
     }
 
+    pub(super) fn start_batch_exif_task(
+        &mut self,
+        tab_id: u64,
+        paths: Vec<PathBuf>,
+        draft: BatchEditDraft,
+    ) {
+        if paths.is_empty() || self.bg_task.is_some() {
+            return;
+        }
+        let total = paths.len();
+        let done = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done_bg = done.clone();
+        let cancel_bg = cancel.clone();
+        let make_backup = self.settings.backup;
+        let batch_threads = self.settings.batch_write_threads;
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+
+        self.bg_task = Some(BackgroundTask {
+            title: i18n::tr("批量写入 EXIF", "Batch Writing EXIF").to_string(),
+            total,
+            done,
+            cancel,
+            rx,
+            started,
+        });
+        std::thread::Builder::new()
+            .name("exif-batch-write".to_string())
+            .spawn(move || {
+                let workers = if batch_threads > 0 {
+                    batch_threads.clamp(1, 16).min(total).max(1)
+                } else {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .min(8)
+                        .min(total)
+                        .max(1)
+                };
+                let chunk_size = total.div_ceil(workers);
+                let mut ok_paths = Vec::new();
+                let mut failed = Vec::new();
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for chunk in paths.chunks(chunk_size) {
+                        let done_c = &done_bg;
+                        let cancel_c = &cancel_bg;
+                        let draft_c = &draft;
+                        handles.push(scope.spawn(move || {
+                            let mut local_ok = Vec::new();
+                            let mut local_fail = Vec::new();
+                            for path in chunk {
+                                if cancel_c.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let outcome = if draft_c.strip_all_privacy {
+                                    exif_io::strip_all_privacy(path, make_backup).map(|_| ())
+                                } else {
+                                    exif_io::read_editable(path).and_then(|orig| {
+                                        let mut fields = orig.clone();
+                                        draft_c.apply_to(&mut fields);
+                                        exif_io::save_edits_with_baseline(
+                                            path,
+                                            &fields,
+                                            Some(&orig),
+                                            make_backup,
+                                        )
+                                        .map(|_| ())
+                                    })
+                                };
+                                match outcome {
+                                    Ok(()) => local_ok.push(path.clone()),
+                                    Err(err) => local_fail.push((path.clone(), err)),
+                                }
+                                done_c.fetch_add(1, Ordering::Relaxed);
+                            }
+                            (local_ok, local_fail)
+                        }));
+                    }
+                    for h in handles {
+                        if let Ok((lok, lfail)) = h.join() {
+                            ok_paths.extend(lok);
+                            failed.extend(lfail);
+                        }
+                    }
+                });
+                let cancelled = cancel_bg.load(Ordering::Relaxed);
+                let _ = tx.send(BackgroundTaskOutcome::BatchExif {
+                    tab_id,
+                    ok_paths,
+                    failed,
+                    cancelled,
+                    elapsed: started.elapsed(),
+                });
+            })
+            .expect("无法启动批量 EXIF 写入线程");
+    }
+
+    pub(super) fn start_delete_task(&mut self, tab_id: u64, paths: Vec<PathBuf>, permanent: bool) {
+        if paths.is_empty() || self.bg_task.is_some() {
+            return;
+        }
+        let total = paths.len();
+        let done = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done_bg = done.clone();
+        let cancel_bg = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+
+        self.bg_task = Some(BackgroundTask {
+            title: if permanent {
+                i18n::tr("彻底永久删除文件", "Deleting Permanently").to_string()
+            } else {
+                i18n::tr("移至系统回收站", "Moving to Trash").to_string()
+            },
+            total,
+            done,
+            cancel,
+            rx,
+            started,
+        });
+        std::thread::Builder::new()
+            .name("exif-batch-delete".to_string())
+            .spawn(move || {
+                let mut deleted = Vec::new();
+                let mut failed = Vec::new();
+                for path in &paths {
+                    if cancel_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let res = if permanent {
+                        std::fs::remove_file(path).map_err(|e| {
+                            format!(
+                                "{}{e}",
+                                i18n::tr("永久删除失败：", "Permanent delete failed: ")
+                            )
+                        })
+                    } else {
+                        platform::move_to_trash(path)
+                    };
+                    match res {
+                        Ok(()) => deleted.push(path.clone()),
+                        Err(err) => failed.push((path.clone(), err)),
+                    }
+                    done_bg.fetch_add(1, Ordering::Relaxed);
+                }
+                let cancelled = cancel_bg.load(Ordering::Relaxed);
+                let _ = tx.send(BackgroundTaskOutcome::Delete {
+                    tab_id,
+                    permanent,
+                    deleted,
+                    failed,
+                    cancelled,
+                });
+            })
+            .expect("无法启动批量删除线程");
+    }
+
+    pub(super) fn start_quarantine_task(&mut self, tab_id: u64, paths: Vec<PathBuf>) {
+        if paths.is_empty() || self.bg_task.is_some() {
+            return;
+        }
+        let Some(root) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.folder.clone())
+        else {
+            return;
+        };
+        let folder_name = self.settings.quarantine_folder.clone();
+        let total = paths.len();
+        let done = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done_bg = done.clone();
+        let cancel_bg = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+
+        self.bg_task = Some(BackgroundTask {
+            title: i18n::tr("移入隔离文件夹", "Moving to Quarantine").to_string(),
+            total,
+            done,
+            cancel,
+            rx,
+            started,
+        });
+        std::thread::Builder::new()
+            .name("exif-quarantine".to_string())
+            .spawn(move || {
+                let mut moved = Vec::new();
+                let mut failed = Vec::new();
+                let mut dest_dir = root.join(&folder_name);
+                for path in &paths {
+                    if cancel_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let slice = std::slice::from_ref(path);
+                    let (d, m, f) = quarantine_files(&root, &folder_name, slice);
+                    dest_dir = d;
+                    moved.extend(m);
+                    failed.extend(f);
+                    done_bg.fetch_add(1, Ordering::Relaxed);
+                }
+                let cancelled = cancel_bg.load(Ordering::Relaxed);
+                let _ = tx.send(BackgroundTaskOutcome::Quarantine {
+                    tab_id,
+                    moved,
+                    failed,
+                    dest_dir,
+                    cancelled,
+                });
+            })
+            .expect("无法启动隔离移动线程");
+    }
+
+    pub(super) fn start_manifest_export_task(
+        &mut self,
+        items: Vec<MediaEntry>,
+        include_sha256: bool,
+        as_csv: bool,
+        output: PathBuf,
+    ) {
+        if self.bg_task.is_some() {
+            return;
+        }
+        let total = items.len();
+        let done = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done_bg = done.clone();
+        let cancel_bg = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+
+        self.bg_task = Some(BackgroundTask {
+            title: if as_csv {
+                i18n::tr("导出 CSV 元数据清单", "Exporting CSV Manifest").to_string()
+            } else {
+                i18n::tr("导出 JSON 元数据清单", "Exporting JSON Manifest").to_string()
+            },
+            total,
+            done,
+            cancel,
+            rx,
+            started,
+        });
+        std::thread::Builder::new()
+            .name("exif-manifest-export".to_string())
+            .spawn(move || {
+                let refs: Vec<&MediaEntry> = items.iter().collect();
+                let result = if as_csv {
+                    export_manifest_csv_with_progress(
+                        &refs,
+                        include_sha256,
+                        &output,
+                        Some(done_bg.as_ref()),
+                        Some(cancel_bg.as_ref()),
+                    )
+                } else {
+                    export_manifest_json_with_progress(
+                        &refs,
+                        include_sha256,
+                        &output,
+                        Some(done_bg.as_ref()),
+                        Some(cancel_bg.as_ref()),
+                    )
+                };
+                let cancelled = cancel_bg.load(Ordering::Relaxed);
+                let _ = tx.send(BackgroundTaskOutcome::ManifestExport {
+                    output,
+                    result,
+                    cancelled,
+                });
+            })
+            .expect("无法启动清单导出线程");
+    }
+
+    fn poll_background_task(&mut self, ctx: &egui::Context) {
+        let outcome = if let Some(task) = self.bg_task.as_ref() {
+            match task.rx.try_recv() {
+                Ok(out) => Some(Some(out)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(None),
+            }
+        } else {
+            return;
+        };
+        let Some(outcome) = outcome else {
+            return;
+        };
+        self.bg_task = None;
+        let Some(outcome) = outcome else {
+            self.set_toast(
+                ToastKind::Error,
+                i18n::tr(
+                    "后台任务线程意外结束",
+                    "Background task worker terminated unexpectedly",
+                ),
+            );
+            ctx.request_repaint();
+            return;
+        };
+        match outcome {
+            BackgroundTaskOutcome::BatchExif {
+                tab_id,
+                ok_paths,
+                failed,
+                cancelled,
+                elapsed,
+            } => {
+                if let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                    let _ = self.with_tab_mut(tab_idx, |app, _, tab| {
+                        for path in &ok_paths {
+                            let old_entry = tab.entry_by_path(path).cloned();
+                            app.meta_cache.forget(path);
+                            let new_entry = scan::load_entry(path, &app.meta_cache);
+                            if let Some(old) = &old_entry {
+                                app.invalidate_entry_visuals(old);
+                                tab.total_bytes = tab
+                                    .total_bytes
+                                    .saturating_sub(old.size)
+                                    .saturating_add(new_entry.size);
+                            }
+                            if let Some(idx) = tab.entries.iter().position(|e| &e.path == path) {
+                                tab.entries[idx] = new_entry.clone();
+                            }
+                            if app.studio.primary_path.as_deref() == Some(path.as_path()) {
+                                app.studio.meta = Some(FrameMetadata::from_entry(&new_entry));
+                                app.studio.preview_dirty = true;
+                            }
+                        }
+                        app.meta_cache.save();
+                        tab.entry_index_dirty = true;
+                        tab.filter_dirty = true;
+                        tab.stats_dirty = true;
+                        tab.details = None;
+                        tab.details_request = None;
+                        app.api_dirty = true;
+                    });
+                }
+                let ok_count = ok_paths.len();
+                let fail_count = failed.len();
+                let secs = elapsed.as_secs_f32();
+                if fail_count == 0 && !cancelled {
+                    self.set_toast(
+                        ToastKind::Success,
+                        if i18n::is_en() {
+                            format!("Updated {ok_count} photo(s) ({secs:.2}s)")
+                        } else {
+                            format!("批量写入完成：已更新 {ok_count} 张照片（{secs:.2}s）")
+                        },
+                    );
+                } else if fail_count == 0 && cancelled {
+                    self.set_toast(
+                        ToastKind::Info,
+                        if i18n::is_en() {
+                            format!("Cancelled — {ok_count} photo(s) already updated")
+                        } else {
+                            format!("任务已取消：此前已更新 {ok_count} 张照片")
+                        },
+                    );
+                } else {
+                    let (first_path, first_err) = &failed[0];
+                    let first_name = first_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| first_path.display().to_string());
+                    self.set_toast(
+                        ToastKind::Error,
+                        if i18n::is_en() {
+                            format!(
+                                "Updated {ok_count}, {fail_count} failed ({first_name}: {first_err})"
+                            )
+                        } else {
+                            format!(
+                                "成功 {ok_count} 张，失败 {fail_count} 张（{first_name}：{first_err}）"
+                            )
+                        },
+                    );
+                }
+            }
+            BackgroundTaskOutcome::Delete {
+                tab_id,
+                permanent,
+                deleted,
+                failed,
+                cancelled,
+            } => {
+                if !deleted.is_empty()
+                    && let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id)
+                {
+                    let _ = self.with_tab_mut(tab_idx, |app, _, tab| {
+                        for path in &deleted {
+                            if let Some(entry) = tab.entry_by_path(path).cloned() {
+                                app.invalidate_entry_visuals(&entry);
+                            }
+                            app.meta_cache.forget(path);
+                        }
+                        let removed: HashSet<PathBuf> = deleted.iter().cloned().collect();
+                        tab.remove_paths(&removed);
+                        app.api_dirty = true;
+                    });
+                }
+                let verb = if permanent {
+                    i18n::tr("彻底删除", "Permanently deleted")
+                } else {
+                    i18n::tr("移入回收站", "Moved to Trash")
+                };
+                if failed.is_empty() {
+                    self.set_toast(
+                        if cancelled {
+                            ToastKind::Info
+                        } else {
+                            ToastKind::Success
+                        },
+                        if i18n::is_en() {
+                            if cancelled {
+                                format!("Cancelled — {verb} {} file(s)", deleted.len())
+                            } else {
+                                format!("{verb} {} file(s)", deleted.len())
+                            }
+                        } else if cancelled {
+                            format!("任务已取消：已{verb} {} 个文件", deleted.len())
+                        } else {
+                            format!("已{verb} {} 个文件", deleted.len())
+                        },
+                    );
+                } else {
+                    let (first_path, first_err) = &failed[0];
+                    let first_name = first_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| first_path.display().to_string());
+                    self.set_toast(
+                        ToastKind::Error,
+                        if i18n::is_en() {
+                            format!(
+                                "{verb} {}, {} failed ({first_name}: {first_err})",
+                                deleted.len(),
+                                failed.len()
+                            )
+                        } else {
+                            format!(
+                                "{verb} {} 个，{} 个失败（{first_name}：{first_err}）",
+                                deleted.len(),
+                                failed.len()
+                            )
+                        },
+                    );
+                }
+            }
+            BackgroundTaskOutcome::Quarantine {
+                tab_id,
+                moved,
+                failed,
+                dest_dir,
+                cancelled,
+            } => {
+                if !moved.is_empty()
+                    && let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id)
+                {
+                    let _ = self.with_tab_mut(tab_idx, |app, _, tab| {
+                        for path in &moved {
+                            if let Some(entry) = tab.entry_by_path(path).cloned() {
+                                app.invalidate_entry_visuals(&entry);
+                            }
+                            app.meta_cache.forget(path);
+                        }
+                        let removed: HashSet<PathBuf> = moved.iter().cloned().collect();
+                        tab.remove_paths(&removed);
+                        app.api_dirty = true;
+                    });
+                }
+                if failed.is_empty() {
+                    self.set_toast(
+                        if cancelled {
+                            ToastKind::Info
+                        } else {
+                            ToastKind::Success
+                        },
+                        if i18n::is_en() {
+                            if cancelled {
+                                format!(
+                                    "Cancelled — moved {} photo(s) to {}",
+                                    moved.len(),
+                                    dest_dir.display()
+                                )
+                            } else {
+                                format!("Moved {} photo(s) to {}", moved.len(), dest_dir.display())
+                            }
+                        } else if cancelled {
+                            format!(
+                                "任务已取消：已移出 {} 张照片到 {}",
+                                moved.len(),
+                                dest_dir.display()
+                            )
+                        } else {
+                            format!("已安全移出 {} 张照片到 {}", moved.len(), dest_dir.display())
+                        },
+                    );
+                } else {
+                    let (first_path, first_err) = &failed[0];
+                    let first_name = first_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| first_path.display().to_string());
+                    self.set_toast(
+                        ToastKind::Error,
+                        if i18n::is_en() {
+                            format!(
+                                "Moved {}, {} failed ({first_name}: {first_err})",
+                                moved.len(),
+                                failed.len()
+                            )
+                        } else {
+                            format!(
+                                "移出 {} 张，{} 张失败（{first_name}：{first_err}）",
+                                moved.len(),
+                                failed.len()
+                            )
+                        },
+                    );
+                }
+            }
+            BackgroundTaskOutcome::ManifestExport {
+                output,
+                result,
+                cancelled,
+            } => match result {
+                Ok(count) => self.set_toast(
+                    ToastKind::Success,
+                    if i18n::is_en() {
+                        format!("Exported {count} record(s) to {}", output.display())
+                    } else {
+                        format!("已导出 {count} 条记录到 {}", output.display())
+                    },
+                ),
+                Err(err) => self.set_toast(
+                    if cancelled {
+                        ToastKind::Info
+                    } else {
+                        ToastKind::Error
+                    },
+                    err,
+                ),
+            },
+        }
+        ctx.request_repaint();
+    }
+
     fn register_watermark_output(&mut self, tab_id: u64, path: &Path) {
+        if self.settings.hide_output_subfolders {
+            return;
+        }
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
             return;
         };
@@ -2524,12 +2754,19 @@ impl ExifStudioApp {
             return;
         }
         let entry = scan::load_entry(path, &self.meta_cache);
+        if entry.kind == MediaKind::Image {
+            tab.image_count += 1;
+        }
+        tab.total_bytes = tab.total_bytes.saturating_add(entry.size);
         tab.entries.push(entry);
         tab.entries
             .sort_by_cached_key(|entry| (entry.name.to_lowercase(), entry.path.clone()));
         tab.entry_index_dirty = true;
         tab.filter_dirty = true;
+        tab.favorites_dirty = true;
+        tab.folder_groups_dirty = true;
         tab.stats_dirty = true;
+        tab.mark_selection_dirty();
         self.api_dirty = true;
     }
 
@@ -2639,13 +2876,32 @@ impl Drop for ExifStudioApp {
         self.vision_cache.save();
         self.watermark_index.save();
         self.annotations.save();
-        self.settings.save();
+        self.save_settings();
     }
 }
 
 impl eframe::App for ExifStudioApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.pending_close_viewport {
+            self.pending_close_viewport = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            if let Some(dirty_tab_id) = self
+                .tabs
+                .iter()
+                .find(|tab| tab.edit_is_dirty())
+                .map(|tab| tab.id)
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.pending_action = Some(PendingAction {
+                    tab_id: dirty_tab_id,
+                    action: TabAction::CloseApp,
+                });
+            }
+        }
         // 底层「白露未晞」双瞳柔光氛围画布（画在根 ui.painter()，确保严格位于各 Panel 之下）
         widgets::paint_ambient_canvas(ui, self.settings.theme);
 
@@ -2661,9 +2917,8 @@ impl eframe::App for ExifStudioApp {
         self.poll_scans(&ctx);
         self.poll_details(&ctx);
         self.poll_vision(&ctx);
-        self.poll_watermark(&ctx);
-        self.poll_frame_dialog(&ctx);
         self.poll_studio(&ctx);
+        self.poll_background_task(&ctx);
         self.poll_images(&ctx);
         let cur_ann_rev = self.annotations.revision();
         if cur_ann_rev != self.annotations_seen_rev {
@@ -2678,8 +2933,13 @@ impl eframe::App for ExifStudioApp {
             match geo_res {
                 Ok(hits) if hits.is_empty() => {
                     modal.state.search_hits.clear();
-                    modal.state.search_error =
-                        Some("未找到匹配地点，可尝试更具体的城市或地标名".to_string());
+                    modal.state.search_error = Some(
+                        i18n::tr(
+                            "未找到匹配地点，可尝试更具体的城市或地标名",
+                            "No matching places found — try a more specific city or landmark",
+                        )
+                        .to_string(),
+                    );
                 }
                 Ok(hits) => {
                     modal.state.search_error = None;
@@ -2721,12 +2981,12 @@ impl eframe::App for ExifStudioApp {
 
         let non_lightbox_modal = self.show_settings
             || self.show_onboarding_guide
-            || self.watermark_dialog.is_some()
-            || self.frame_dialog.is_some()
             || self.pending_action.is_some()
             || self.pending_open_video.is_some()
             || self.pending_quarantine.is_some()
-            || self.pending_delete.is_some();
+            || self.pending_delete.is_some()
+            || self.pending_batch_exif.is_some()
+            || self.bg_task.is_some();
         if non_lightbox_modal {
             widgets::modal_scrim(&ctx);
         }
@@ -2739,19 +2999,24 @@ impl eframe::App for ExifStudioApp {
 
         self.show_settings_window(&ctx);
         self.show_onboarding_overlay(&ctx);
-        self.show_watermark_dialog(&ctx);
-        self.show_frame_dialog(&ctx);
         self.show_unsaved_dialog(&ctx);
         self.show_external_open_dialog(&ctx);
         self.show_quarantine_dialog(&ctx);
         self.show_delete_dialog(&ctx);
+        self.show_batch_exif_confirm_dialog(&ctx);
+        self.show_background_task_modal(&ctx);
         if let Some(mut modal) = self.map_modal.take() {
             match map_picker::show_map_picker_modal(&ctx, &mut self.map_service, &mut modal) {
                 MapModalAction::None => {
                     self.map_modal = Some(modal);
                 }
-                MapModalAction::Close => {}
+                MapModalAction::Close => {
+                    self.map_service.cancel_search();
+                }
                 MapModalAction::Confirm(lat, lon) => {
+                    self.map_service.cancel_search();
+                    modal.state.wheel_armed = false;
+                    modal.state.hover_entered_at = None;
                     let lat_str = trim_float(lat, 6);
                     let lon_str = trim_float(lon, 6);
                     match modal.target {
@@ -2797,15 +3062,8 @@ impl eframe::App for ExifStudioApp {
         let vision_busy = self.tabs.iter().any(|tab| tab.vision.is_some());
         let fast_busy = self.tabs.iter().any(|tab| tab.scanning)
             || self.tabs.iter().any(|tab| tab.details_request.is_some())
-            || self
-                .watermark_dialog
-                .as_ref()
-                .is_some_and(|dialog| dialog.busy)
-            || self
-                .frame_dialog
-                .as_ref()
-                .is_some_and(|dialog| dialog.preview_busy || dialog.export_busy)
             || self.studio.is_busy()
+            || self.bg_task.is_some()
             || self.folder_picker.is_some()
             || !self.thumb_pending.is_empty()
             || !self.thumb_ready.is_empty()

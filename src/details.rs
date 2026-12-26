@@ -47,7 +47,11 @@ impl DetailsService {
         std::thread::Builder::new()
             .name("exif-details".to_string())
             .spawn(move || {
-                while let Ok(request) = request_rx.recv() {
+                while let Ok(mut request) = request_rx.recv() {
+                    // Rapid arrow-key stepping queues many requests; only decode the latest one.
+                    while let Ok(newer) = request_rx.try_recv() {
+                        request = newer;
+                    }
                     let details = build_details(&request.entry);
                     if result_tx
                         .send(DetailsResult {

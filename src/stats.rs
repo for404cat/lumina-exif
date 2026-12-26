@@ -32,6 +32,7 @@ pub struct Stats {
     pub gps_count: usize,
     pub gps_points: Vec<(f64, f64)>,
     pub gps_clusters: Vec<GpsCluster>,
+    pub total_gps_clusters: usize,
     pub image_resolutions: BTreeMap<String, usize>,
     pub video_codecs: BTreeMap<String, usize>,
     pub video_resolutions: BTreeMap<String, usize>,
@@ -90,11 +91,14 @@ impl Stats {
                     if let Some(iso) = info.iso {
                         *stats.isos.entry(iso).or_insert(0) += 1;
                     }
-                    if let Some(f) = info.f_number.filter(|f| *f > 0.0) {
+                    if let Some(f) = info
+                        .f_number
+                        .filter(|f| f.is_finite() && *f > 0.0 && *f <= 256.0)
+                    {
                         let key = (f * 10.0).round() as u32;
                         *stats.apertures.entry(key).or_insert(0) += 1;
                     }
-                    if let Some(focal) = info.focal_length
+                    if let Some(focal) = info.focal_length.filter(|v| v.is_finite() && *v > 0.0)
                         && let Some(index) = FOCAL_BINS
                             .iter()
                             .position(|(_, min, max)| focal >= *min && focal < *max)
@@ -118,12 +122,11 @@ impl Stats {
                     if let Some(resolution) = resolution_label(info.width, info.height) {
                         *stats.image_resolutions.entry(resolution).or_insert(0) += 1;
                     }
-                    if let Some((lat, lon)) = info.gps {
+                    if let Some((lat, lon)) = info.gps.filter(|&(la, lo)| valid_gps(la, lo)) {
                         stats.gps_count += 1;
                         gps_all.push((lat, lon));
-                        let acc = cluster_acc
-                            .entry(format!("{lat:.2}, {lon:.2}"))
-                            .or_insert((0.0, 0.0, 0));
+                        let key = cluster_key(lat, lon);
+                        let acc = cluster_acc.entry(key).or_insert((0.0, 0.0, 0));
                         acc.0 += lat;
                         acc.1 += lon;
                         acc.2 += 1;
@@ -149,12 +152,11 @@ impl Stats {
                     if let Some(duration) = info.duration_secs {
                         stats.video_seconds += duration;
                     }
-                    if let Some((lat, lon)) = info.gps {
+                    if let Some((lat, lon)) = info.gps.filter(|&(la, lo)| valid_gps(la, lo)) {
                         stats.gps_count += 1;
                         gps_all.push((lat, lon));
-                        let acc = cluster_acc
-                            .entry(format!("{lat:.2}, {lon:.2}"))
-                            .or_insert((0.0, 0.0, 0));
+                        let key = cluster_key(lat, lon);
+                        let acc = cluster_acc.entry(key).or_insert((0.0, 0.0, 0));
                         acc.0 += lat;
                         acc.1 += lon;
                         acc.2 += 1;
@@ -180,11 +182,34 @@ impl Stats {
             })
             .collect();
         clusters.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
+        stats.total_gps_clusters = clusters.len();
         clusters.truncate(32);
         stats.gps_clusters = clusters;
 
         stats
     }
+}
+
+fn valid_gps(lat: f64, lon: f64) -> bool {
+    lat.is_finite()
+        && lon.is_finite()
+        && (-90.0..=90.0).contains(&lat)
+        && (-180.0..=180.0).contains(&lon)
+        && !(lat.abs() < 1e-6 && lon.abs() < 1e-6)
+}
+
+fn cluster_key(lat: f64, lon: f64) -> String {
+    let mut qlat = (lat * 100.0).round() / 100.0;
+    if qlat == 0.0 {
+        qlat = 0.0;
+    }
+    let mut qlon = (lon * 100.0).round() / 100.0;
+    if qlon == 0.0 {
+        qlon = 0.0;
+    } else if qlon <= -180.0 {
+        qlon = 180.0;
+    }
+    format!("{qlat:.2}, {qlon:.2}")
 }
 
 fn clean(value: &Option<String>) -> Option<String> {
@@ -225,11 +250,61 @@ pub fn sorted_counts(map: &BTreeMap<String, usize>, limit: usize) -> Vec<(String
 }
 
 pub fn sorted_numeric_counts(map: &BTreeMap<u32, usize>, limit: usize) -> Vec<(u32, usize)> {
-    let mut values: Vec<(u32, usize)> = map.iter().map(|(k, v)| (*k, *v)).collect();
-    values.sort_by_key(|(k, _)| *k);
-    if values.len() > limit {
-        let step = (values.len() as f64 / limit as f64).ceil() as usize;
-        values = values.into_iter().step_by(step.max(1)).collect();
+    if limit == 0 {
+        return Vec::new();
     }
+    let mut values: Vec<(u32, usize)> = map.iter().map(|(k, v)| (*k, *v)).collect();
+    if values.len() > limit {
+        values.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        values.truncate(limit);
+    }
+    values.sort_by_key(|(k, _)| *k);
     values
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ImageInfo, MediaEntry};
+
+    #[test]
+    fn filters_invalid_gps_aperture_focal_and_merges_neg_zero() {
+        let mk =
+            |name: &str, gps: Option<(f64, f64)>, f_number: Option<f64>, focal: Option<f64>| {
+                MediaEntry {
+                    path: PathBuf::from(name),
+                    kind: MediaKind::Image,
+                    name: name.to_string(),
+                    ext: "jpg".to_string(),
+                    size: 100,
+                    modified: None,
+                    image: Some(ImageInfo {
+                        gps,
+                        f_number,
+                        focal_length: focal,
+                        ..Default::default()
+                    }),
+                    video: None,
+                    read_error: None,
+                }
+            };
+        let entries = vec![
+            mk(
+                "nan.jpg",
+                Some((f64::NAN, f64::NAN)),
+                Some(f64::INFINITY),
+                Some(0.0),
+            ),
+            mk("null.jpg", Some((0.0, 0.0)), Some(2.8), Some(35.0)),
+            mk("g1.jpg", Some((51.48, -0.002)), None, None),
+            mk("g2.jpg", Some((51.48, 0.002)), None, None),
+        ];
+        let s = Stats::compute(&entries);
+        assert_eq!(s.gps_count, 2);
+        assert_eq!(s.gps_clusters.len(), 1);
+        assert_eq!(s.total_gps_clusters, 1);
+        assert_eq!(s.gps_clusters[0].label, "51.48, 0.00");
+        assert_eq!(s.apertures.len(), 1);
+        assert_eq!(s.focal_bins[0].1, 0);
+    }
 }

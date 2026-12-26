@@ -8,11 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n;
-use crate::model::path_key;
+use crate::model::normalized_path_key;
 use crate::platform;
 
 const STORE_VERSION: u32 = 1;
-const MAX_STORE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_STORE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ANNOTATIONS: usize = 100_000;
 const MAX_BADGES: usize = 8;
 const MAX_TAGS: usize = 24;
@@ -133,7 +133,7 @@ impl AnnotationStore {
         let mut by_key = HashMap::new();
         for item in read_store(&path) {
             if let Some(clean) = item.sanitized() {
-                by_key.insert(path_key(Path::new(&clean.path)), clean);
+                by_key.insert(normalized_path_key(Path::new(&clean.path)), clean);
             }
         }
         Arc::new(Self {
@@ -167,7 +167,7 @@ impl AnnotationStore {
     }
 
     pub fn get(&self, path: &Path) -> Option<PhotoAnnotation> {
-        let key = path_key(path);
+        let key = normalized_path_key(path);
         self.inner
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -195,13 +195,11 @@ impl AnnotationStore {
         let mut accepted = 0usize;
         for raw in items {
             if let Some(clean) = raw.sanitized() {
-                if guard.by_key.len() >= MAX_ANNOTATIONS {
-                    let key = path_key(Path::new(&clean.path));
-                    if !guard.by_key.contains_key(&key) {
-                        continue;
-                    }
+                let key = normalized_path_key(Path::new(&clean.path));
+                if guard.by_key.len() >= MAX_ANNOTATIONS && !guard.by_key.contains_key(&key) {
+                    continue;
                 }
-                guard.by_key.insert(path_key(Path::new(&clean.path)), clean);
+                guard.by_key.insert(key, clean);
                 accepted += 1;
             }
         }
@@ -213,7 +211,7 @@ impl AnnotationStore {
     }
 
     pub fn remove_by_path(&self, path: &Path) -> bool {
-        let key = path_key(path);
+        let key = normalized_path_key(path);
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let removed = guard.by_key.remove(&key).is_some();
         if removed {
@@ -238,20 +236,19 @@ impl AnnotationStore {
     }
 
     pub fn clear_all(&self) -> usize {
+        let _save_guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let count = guard.by_key.len();
-        if count > 0 {
-            guard.by_key.clear();
-            guard.dirty = false;
-            guard.revision = guard.revision.wrapping_add(1);
-        }
+        guard.by_key.clear();
+        guard.dirty = false;
+        guard.revision = guard.revision.wrapping_add(1);
         let _ = fs::remove_file(&self.path);
         count
     }
 
     pub fn save(&self) {
         let _save_guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (snap_rev, snapshot) = {
+        let (snap_rev, mut snapshot) = {
             let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
             if !guard.dirty {
                 return;
@@ -261,12 +258,19 @@ impl AnnotationStore {
                 guard.by_key.values().cloned().collect::<Vec<_>>(),
             )
         };
-        let payload = StoreFile {
-            version: STORE_VERSION,
-            items: snapshot,
-        };
-        let Ok(bytes) = serde_json::to_vec(&payload) else {
-            return;
+        let bytes = loop {
+            let payload = StoreFile {
+                version: STORE_VERSION,
+                items: snapshot.clone(),
+            };
+            let Ok(encoded) = serde_json::to_vec(&payload) else {
+                return;
+            };
+            if (encoded.len() as u64) <= MAX_STORE_BYTES || snapshot.is_empty() {
+                break encoded;
+            }
+            snapshot.sort_by_key(|item| std::cmp::Reverse(item.updated_at));
+            snapshot.truncate(snapshot.len() * 3 / 4);
         };
         let Some(parent) = self.path.parent() else {
             return;
@@ -278,13 +282,9 @@ impl AnnotationStore {
         let temporary = self
             .path
             .with_extension(format!("tmp-{}-{seq}", std::process::id()));
-        if fs::write(&temporary, bytes).is_err() {
+        if write_private_file(&temporary, &bytes).is_err() {
+            let _ = fs::remove_file(&temporary);
             return;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600));
         }
         if fs::rename(&temporary, &self.path).is_ok() {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
@@ -295,6 +295,20 @@ impl AnnotationStore {
             let _ = fs::remove_file(&temporary);
         }
     }
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 fn read_store(path: &Path) -> Vec<PhotoAnnotation> {
@@ -388,5 +402,23 @@ mod tests {
         .sanitized()
         .unwrap();
         assert_eq!(nan_item.score, None);
+
+        #[cfg(target_os = "windows")]
+        {
+            let win_store = AnnotationStore::load_from(dir.path().join("win_ann.json"));
+            win_store.upsert_many(vec![PhotoAnnotation {
+                path: "D:/Photos/IMG_001.JPG".to_string(),
+                source: "py".to_string(),
+                status: Some(CullStatus::Pick),
+                score: Some(9.0),
+                badges: vec![],
+                tags: vec![],
+                note: None,
+                updated_at: 0,
+            }]);
+            assert!(win_store.get(Path::new(r"d:\photos\img_001.jpg")).is_some());
+            assert!(win_store.remove_by_path(Path::new(r"D:\Photos\IMG_001.JPG")));
+            assert!(win_store.is_empty());
+        }
     }
 }

@@ -144,9 +144,11 @@ impl ExifStudioApp {
             });
 
         if toggle_theme {
+            self.cli_theme_override = None;
             self.settings.theme = self.settings.theme.toggle();
+            self.persisted_theme = self.settings.theme;
             self.settings_draft.theme = self.settings.theme;
-            self.settings.save();
+            self.save_settings();
             widgets::apply_theme(root.ctx(), self.settings.theme);
             root.ctx().request_repaint();
         }
@@ -291,14 +293,23 @@ impl ExifStudioApp {
             {
                 if let Some(entry) = tab.selected_entry() {
                     right_parts.push(widgets::truncate(&entry.name, 46));
+                    if entry.kind == crate::model::MediaKind::Image {
+                        right_parts.push(
+                            i18n::tr(
+                                "Space 大图 · Ctrl/Shift 多选",
+                                "Space Lightbox · Ctrl/Shift Multi-select",
+                            )
+                            .to_string(),
+                        );
+                    } else {
+                        right_parts.push(
+                            i18n::tr("Ctrl/Shift 多选", "Ctrl/Shift Multi-select").to_string(),
+                        );
+                    }
+                } else {
+                    right_parts
+                        .push(i18n::tr("Ctrl/Shift 多选", "Ctrl/Shift Multi-select").to_string());
                 }
-                right_parts.push(
-                    i18n::tr(
-                        "Space 大图 · Ctrl/Shift 多选",
-                        "Space Lightbox · Ctrl/Shift Multi-select",
-                    )
-                    .to_string(),
-                );
             } else if tab.view == ViewTab::Duplicates && tab.duplicate_compare.is_some() {
                 right_parts.push(
                     i18n::tr(
@@ -469,6 +480,7 @@ impl ExifStudioApp {
         }
         let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let p = widgets::palette_ctx(ctx);
+        let mut open = true;
         let mut dismiss = esc;
         let mut jump_view: Option<ViewTab> = None;
 
@@ -479,6 +491,7 @@ impl ExifStudioApp {
         .id(Id::unique("onboarding-guide-modal"))
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .fixed_size(Vec2::new(620.0, 336.0))
@@ -569,26 +582,29 @@ impl ExifStudioApp {
             });
         });
 
-        if dismiss {
+        if dismiss || !open {
             self.show_onboarding_guide = false;
             let ver = env!("CARGO_PKG_VERSION").to_string();
             if self.settings.last_seen_guide_version != ver {
                 self.settings.last_seen_guide_version = ver.clone();
                 self.settings_draft.last_seen_guide_version = ver;
-                self.settings.save();
+                self.save_settings();
             }
-            if let Some(view) = jump_view
-                && let Some(idx) = self.active
-                && let Some(tab) = self.tabs.get_mut(idx)
-            {
-                tab.view = view;
-                tab.bump_transition();
-                if view == ViewTab::Stats {
-                    tab.stats_dirty = true;
-                } else if view == ViewTab::Duplicates {
-                    tab.duplicates_page = 0;
-                    tab.duplicates_loaded = super::tab::DUPLICATES_WATERFALL_CHUNK;
-                    tab.duplicates_scroll_top = true;
+            if let Some(view) = jump_view {
+                if let Some(idx) = self.active
+                    && let Some(tab) = self.tabs.get_mut(idx)
+                {
+                    tab.view = view;
+                    tab.bump_transition();
+                    if view == ViewTab::Stats {
+                        tab.stats_dirty = true;
+                    } else if view == ViewTab::Duplicates {
+                        tab.duplicates_page = 0;
+                        tab.duplicates_loaded = super::tab::DUPLICATES_WATERFALL_CHUNK;
+                        tab.duplicates_scroll_top = true;
+                    }
+                } else {
+                    self.start_view = Some(view);
                 }
             }
             ctx.request_repaint();

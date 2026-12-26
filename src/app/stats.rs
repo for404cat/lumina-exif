@@ -15,9 +15,9 @@ use crate::stats::{self, GpsCluster, Stats};
 use crate::thumbs::ImageJob;
 use crate::widgets::{self, BarInteraction};
 
-use super::helpers::{can_thumbnail, entry_key, export_manifest_csv, export_manifest_json};
+use super::helpers::{can_thumbnail, entry_key};
 use super::tab::{DateScopeFilter, FolderTab, StatsBarKey};
-use super::{ExifStudioApp, MAX_THUMB_INFLIGHT, THUMB_LARGE_SIZE, THUMB_LARGE_VARIANT, ToastKind};
+use super::{ExifStudioApp, MAX_THUMB_INFLIGHT, THUMB_LARGE_SIZE, THUMB_LARGE_VARIANT};
 
 impl ExifStudioApp {
     pub(super) fn central_stats(&mut self, ui: &mut Ui, tab: &mut FolderTab) {
@@ -97,7 +97,8 @@ impl ExifStudioApp {
                 }
             });
 
-            if let Some(key) = active_key
+            if !self.modal_open()
+                && let Some(key) = active_key
                 && let Some((_, anchor_rect)) = bar_anchors.iter().find(|(k, _)| *k == key)
             {
                 let (title, count, sample_path): (String, usize, Option<&PathBuf>) = match key {
@@ -121,6 +122,7 @@ impl ExifStudioApp {
                         .as_ref()
                         .map(|e| entry_key(e, THUMB_LARGE_VARIANT));
                     let texture = thumb_key.and_then(|k| self.thumb_textures.get(&k));
+                    let thumb_failed = thumb_key.is_some_and(|k| self.thumb_failed.contains(&k));
                     if let (Some(e), Some(k)) = (sample_entry.as_ref(), thumb_key)
                         && texture.is_none()
                         && can_thumbnail(e)
@@ -150,6 +152,7 @@ impl ExifStudioApp {
                         count,
                         sample_name,
                         texture,
+                        thumb_failed,
                     );
                 }
             }
@@ -165,23 +168,8 @@ impl ExifStudioApp {
                 .set_file_name(&name)
                 .save_file()
             {
-                let refs: Vec<&MediaEntry> = tab.entries.iter().collect();
-                let res = if export_csv {
-                    export_manifest_csv(&refs, false, &output)
-                } else {
-                    export_manifest_json(&refs, false, &output)
-                };
-                match res {
-                    Ok(count) => self.set_toast(
-                        ToastKind::Success,
-                        if i18n::is_en() {
-                            format!("Exported {count} records to {}", output.display())
-                        } else {
-                            format!("已导出 {count} 条记录到 {}", output.display())
-                        },
-                    ),
-                    Err(err) => self.set_toast(ToastKind::Error, err),
-                }
+                let items: Vec<MediaEntry> = tab.entries.clone();
+                self.start_manifest_export_task(items, false, export_csv, output);
             }
         }
     }
@@ -408,26 +396,40 @@ fn show_stats_view(
 
             let mut render_card = |ui: &mut Ui, id: StatsCardId| match id {
                 StatsCardId::Years => {
+                    let missing = stats
+                        .images
+                        .saturating_sub(stats.years.values().copied().sum::<usize>());
+                    let base_hint = if hover_preview_enabled {
+                        i18n::tr(
+                            "双击开新会话 · 单击/悬停预览",
+                            "Double-click to open · Click/hover preview",
+                        )
+                    } else {
+                        i18n::tr(
+                            "按 EXIF 拍摄时间 · 双击开新会话",
+                            "By EXIF date · Double-click to open",
+                        )
+                    };
+                    let hint = if missing > 0 {
+                        if i18n::is_en() {
+                            format!("{base_hint} · {missing} undated")
+                        } else {
+                            format!("{base_hint} · {missing} 张无拍摄日期")
+                        }
+                    } else {
+                        base_hint.to_string()
+                    };
                     stats_card(
                         ui,
                         i18n::tr("拍摄年份分布", "Shots by Year"),
-                        if hover_preview_enabled {
-                            i18n::tr(
-                                "双击开新会话 · 单击/悬停预览",
-                                "Double-click to open · Click/hover preview",
-                            )
-                        } else {
-                            i18n::tr(
-                                "按 EXIF 拍摄时间 · 双击开新会话",
-                                "By EXIF date · Double-click to open",
-                            )
-                        },
+                        &hint,
                         |ui| {
                             let inter = render_years_adaptive_interactive(
                                 ui,
                                 &stats.years,
                                 p.amber,
                                 !hover_preview_enabled,
+                                true,
                             );
                             for (idx, r) in inter.rects.iter().copied().enumerate() {
                                 if let Some(&y) = year_keys.get(idx) {
@@ -565,21 +567,27 @@ fn show_stats_view(
             ui.add_space(14.0);
 
             // 地理足迹分布（直接接入开源地图引擎，展示真实底图与可点击足迹聚点）
+            let shown_clusters = stats.gps_clusters.len();
+            let total_clusters = stats.total_gps_clusters.max(shown_clusters);
             stats_card(
                 ui,
                 i18n::tr("地理位置分布", "GPS Footprints"),
-                &if i18n::is_en() {
-                    format!(
-                        "{} geotagged · {} cluster(s)",
-                        stats.gps_count,
-                        stats.gps_clusters.len()
-                    )
+                &if total_clusters > shown_clusters {
+                    if i18n::is_en() {
+                        format!(
+                            "{} geotagged · top {shown_clusters} / {total_clusters} clusters",
+                            stats.gps_count
+                        )
+                    } else {
+                        format!(
+                            "{} 个文件带坐标 · 前 {shown_clusters} / {total_clusters} 处拍摄足迹",
+                            stats.gps_count
+                        )
+                    }
+                } else if i18n::is_en() {
+                    format!("{} geotagged · {total_clusters} cluster(s)", stats.gps_count)
                 } else {
-                    format!(
-                        "{} 个文件带坐标 · {} 处拍摄足迹",
-                        stats.gps_count,
-                        stats.gps_clusters.len()
-                    )
+                    format!("{} 个文件带坐标 · {total_clusters} 处拍摄足迹", stats.gps_count)
                 },
                 |ui| {
                     gps_footprint_section(
@@ -804,7 +812,7 @@ fn exposure_section(ui: &mut Ui, stats: &Stats) {
 }
 
 fn render_years_adaptive(ui: &mut Ui, years: &BTreeMap<i32, usize>, color: egui::Color32) {
-    let _ = render_years_adaptive_interactive(ui, years, color, true);
+    let _ = render_years_adaptive_interactive(ui, years, color, true, false);
 }
 
 fn render_years_adaptive_interactive(
@@ -812,13 +820,14 @@ fn render_years_adaptive_interactive(
     years: &BTreeMap<i32, usize>,
     color: egui::Color32,
     show_default_tooltip: bool,
+    interactive: bool,
 ) -> BarInteraction {
     let mut out = BarInteraction::default();
     if years.is_empty() {
         widgets::empty_hint(ui, i18n::tr("暂无拍摄年份数据", "No capture year data"));
         return out;
     }
-    // 只有 1–2 个年份时改用紧凑横向进度条，仍保留悬停/单击预览与双击开新会话
+    // 只有 1–2 个年份时改用紧凑横向进度条，照片年份保留悬停/单击预览与双击开新会话
     if years.len() <= 2 {
         let p = widgets::palette(ui);
         let max = years.values().copied().max().unwrap_or(1).max(1);
@@ -831,9 +840,16 @@ fn render_years_adaptive_interactive(
             };
             let pct = (*count as f64 * 100.0 / total as f64).round() as usize;
             let row_w = ui.available_width();
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 26.0), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(
+                Vec2::new(row_w, 26.0),
+                if interactive {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
             let hovered = resp.hovered();
-            if hovered {
+            if hovered && interactive {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 ui.painter().rect_filled(rect, 6, p.surface_hover);
             }
@@ -842,7 +858,11 @@ fn render_years_adaptive_interactive(
                 Align2::LEFT_CENTER,
                 &label,
                 egui::FontId::proportional(11.5),
-                if hovered { p.text } else { p.muted },
+                if hovered && interactive {
+                    p.text
+                } else {
+                    p.muted
+                },
             );
             let bar_left = rect.left() + 72.0;
             let bar_right = (rect.right() - 88.0).max(bar_left + 40.0);
@@ -864,19 +884,25 @@ fn render_years_adaptive_interactive(
                 egui::FontId::monospace(10.5),
                 p.muted,
             );
-            if resp.double_clicked() {
+            if interactive && resp.double_clicked() {
                 out.double_clicked = Some(idx);
-            } else if resp.clicked() {
+            } else if interactive && resp.clicked() {
                 out.clicked = Some((idx, rect));
             }
             out.rects.push(rect);
             if hovered {
                 out.hovered = Some((idx, rect));
                 if show_default_tooltip {
-                    resp.on_hover_text(if i18n::is_en() {
-                        format!("{label}\n{count} photo(s) · Double-click to open session")
+                    resp.on_hover_text(if interactive {
+                        if i18n::is_en() {
+                            format!("{label}\n{count} photo(s) · Double-click to open session")
+                        } else {
+                            format!("{label}\n{count} 张照片 · 双击新开会话查看")
+                        }
+                    } else if i18n::is_en() {
+                        format!("{label}\n{count} video(s)")
                     } else {
-                        format!("{label}\n{count} 张照片 · 双击新开会话查看")
+                        format!("{label}\n{count} 条视频")
                     });
                 }
             }
@@ -888,6 +914,7 @@ fn render_years_adaptive_interactive(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_stats_bar_preview_popup(
     ctx: &egui::Context,
     tab_id: u64,
@@ -896,6 +923,7 @@ fn show_stats_bar_preview_popup(
     count: usize,
     sample_name: &str,
     texture: Option<&egui::TextureHandle>,
+    thumb_failed: bool,
 ) {
     let p = widgets::palette_for(if ctx.theme() == egui::Theme::Dark {
         ThemeMode::Dark
@@ -937,6 +965,14 @@ fn show_stats_bar_preview_popup(
                             fitted,
                             tex.id(),
                             6,
+                        );
+                    } else if thumb_failed {
+                        ui.painter().text(
+                            img_rect.center(),
+                            Align2::CENTER_CENTER,
+                            i18n::tr("预览不可用", "Preview unavailable"),
+                            egui::FontId::proportional(11.0),
+                            p.coffee,
                         );
                     } else {
                         ui.painter().text(

@@ -77,13 +77,28 @@ impl MetadataCache {
         {
             return None;
         }
-        record.used_at = unix_seconds();
+        if record.schema < LENS_FALLBACK_SCHEMA
+            && record.image.as_ref().is_some_and(|img| {
+                img.has_exif
+                    && img.lens.is_none()
+                    && crate::exif_io::make_has_makernote_lens_fallback(img.make.as_deref())
+            })
+        {
+            return None;
+        }
+        let now = unix_seconds();
         let info = CachedInfo {
             image: record.image.clone(),
             video: record.video.clone(),
         };
+        let touch_dirty = now.saturating_sub(record.used_at) > 86_400;
+        if touch_dirty {
+            record.used_at = now;
+        }
         drop(records);
-        self.dirty.store(true, Ordering::Relaxed);
+        if touch_dirty {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
         if info.image.is_none() && info.video.is_none() {
             None
         } else {
@@ -119,13 +134,13 @@ impl MetadataCache {
     }
 
     pub fn save(&self) {
-        if !self.dirty.load(Ordering::Relaxed) {
-            return;
-        }
         let _save_guard = self
             .save_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.dirty.load(Ordering::Relaxed) {
+            return;
+        }
         let now = unix_seconds();
         let snapshot = {
             let mut records = self
@@ -167,6 +182,10 @@ impl MetadataCache {
     }
 
     pub fn clear(&self) {
+        let _save_guard = self
+            .save_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.records
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -233,12 +252,7 @@ fn write_cache(path: &Path, entries: HashMap<String, Record>) -> Result<(), std:
 }
 
 fn path_key(path: &Path) -> String {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let mut key = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        key.push_str(&format!("{byte:02x}"));
-    }
-    key
+    crate::model::path_key(path)
 }
 
 fn unix_seconds() -> u64 {

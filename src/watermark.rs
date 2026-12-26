@@ -5,9 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
-use image::{
-    DynamicImage, ExtendedColorType, GrayImage, ImageEncoder, ImageReader, Limits, RgbaImage,
-};
+use image::{DynamicImage, ExtendedColorType, GrayImage, ImageReader, Limits, RgbaImage};
 use serde::{Deserialize, Serialize};
 
 use crate::platform;
@@ -112,20 +110,49 @@ pub fn embed_with_options(
         return Err("不会覆盖原文件，请选择另一个输出路径".to_string());
     }
     let orientation = crate::exif_io::read_image_info(source).0.orientation;
-    let image = apply_orientation(decode(source)?, orientation);
+    let (decoded, icc) = decode_with_icc(source)?;
+    let image = apply_orientation(decoded, orientation);
     let rgba = image.to_rgba8();
-    embed_rgba_to_file(rgba, source, output, text, passphrase, robust)
+    embed_rgba_to_file_with_icc(
+        rgba,
+        source,
+        output,
+        text,
+        passphrase,
+        robust,
+        icc.as_deref(),
+    )
 }
 
 /// 直接在内存中的 `RgbaImage` 上嵌入像素级 LSB 隐写水印、计算多尺度视觉指纹并写入瘦身 PNG，
 /// 避免画框导出场景下先落盘临时 PNG 再解码二次写盘的双倍开销。
 pub fn embed_rgba_to_file(
+    rgba: RgbaImage,
+    source_for_exif: &Path,
+    output: &Path,
+    text: &str,
+    passphrase: &str,
+    robust: bool,
+) -> Result<EmbedOutcome, String> {
+    embed_rgba_to_file_with_icc(
+        rgba,
+        source_for_exif,
+        output,
+        text,
+        passphrase,
+        robust,
+        None,
+    )
+}
+
+pub(crate) fn embed_rgba_to_file_with_icc(
     mut rgba: RgbaImage,
     source_for_exif: &Path,
     output: &Path,
     text: &str,
     passphrase: &str,
     robust: bool,
+    icc_profile: Option<&[u8]>,
 ) -> Result<EmbedOutcome, String> {
     let text = text.trim();
     if text.is_empty() {
@@ -166,11 +193,15 @@ pub fn embed_rgba_to_file(
         return Err("输出路径没有父目录".to_string());
     };
     fs::create_dir_all(parent).map_err(|error| format!("无法创建输出目录：{error}"))?;
-    let temporary = output.with_extension(format!("tmp-{}", std::process::id()));
+    let temporary = output.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        WM_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let result = (|| -> Result<(), String> {
         let mut file =
             File::create(&temporary).map_err(|error| format!("无法创建水印文件：{error}"))?;
-        write_optimized_png(&rgba, &mut file)?;
+        write_optimized_png(&rgba, &mut file, icc_profile)?;
         file.sync_all()
             .map_err(|error| format!("无法同步水印文件：{error}"))?;
         fs::rename(&temporary, output).map_err(|error| format!("无法保存水印文件：{error}"))
@@ -180,7 +211,7 @@ pub fn embed_rgba_to_file(
         return Err(error);
     }
 
-    let metadata_copied = copy_metadata(source_for_exif, output);
+    let metadata_copied = copy_metadata(source_for_exif, output, width, height);
     Ok(EmbedOutcome {
         path: output.to_path_buf(),
         metadata_copied,
@@ -234,16 +265,26 @@ fn build_visual_record(
     }
 }
 
-/// 瘦身 PNG 写入：全不透明照片自动剥离多余 Alpha 通道（存 3 通道 RGB8）并启用 Adaptive 自适应行滤波。
-fn write_optimized_png(rgba: &RgbaImage, file: &mut File) -> Result<(), String> {
+static WM_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// 瘦身 PNG 写入：全不透明照片自动剥离多余 Alpha 通道（存 3 通道 RGB8）并启用 Adaptive 自适应行滤波，可选保留 ICC。
+fn write_optimized_png(
+    rgba: &RgbaImage,
+    file: &mut File,
+    icc_profile: Option<&[u8]>,
+) -> Result<(), String> {
+    use image::ImageEncoder;
     let (width, height) = rgba.dimensions();
     let has_alpha = rgba.pixels().any(|p| p[3] != 255);
     let mut writer = BufWriter::new(file);
-    let encoder = PngEncoder::new_with_quality(
+    let mut encoder = PngEncoder::new_with_quality(
         &mut writer,
         CompressionType::Default,
         PngFilterType::Adaptive,
     );
+    if let Some(icc) = icc_profile {
+        let _ = encoder.set_icc_profile(icc.to_vec());
+    }
     if has_alpha {
         encoder
             .write_image(rgba.as_raw(), width, height, ExtendedColorType::Rgba8)
@@ -264,13 +305,21 @@ fn write_optimized_png(rgba: &RgbaImage, file: &mut File) -> Result<(), String> 
         .map_err(|error| format!("无法刷新 PNG 写入缓冲：{error}"))
 }
 
+fn decode_oriented(path: &Path) -> Result<RgbaImage, String> {
+    let orientation = crate::exif_io::read_image_info(path).0.orientation;
+    Ok(apply_orientation(decode(path)?, orientation).to_rgba8())
+}
+
 pub fn extract(path: &Path, passphrase: &str) -> Result<Option<String>, String> {
-    let image = decode(path)?;
-    let rgba = image.to_rgba8();
-    if let Some(text) = extract_v1(&rgba, passphrase)? {
+    let rgba = decode_oriented(path)?;
+    extract_from_rgba(&rgba, passphrase)
+}
+
+fn extract_from_rgba(rgba: &RgbaImage, passphrase: &str) -> Result<Option<String>, String> {
+    if let Some(text) = extract_v1(rgba, passphrase)? {
         return Ok(Some(text));
     }
-    extract_v2_tiled(&rgba, passphrase)
+    extract_v2_tiled(rgba, passphrase)
 }
 
 fn extract_v1(rgba: &RgbaImage, passphrase: &str) -> Result<Option<String>, String> {
@@ -324,7 +373,7 @@ fn extract_v2_tiled(rgba: &RgbaImage, passphrase: &str) -> Result<Option<String>
                     (ly + oy) % TILE_SIZE,
                     ch,
                     mask,
-                    5,
+                    9,
                 );
                 if bit != expected {
                     matched = false;
@@ -378,14 +427,14 @@ pub fn recognize(
     passphrase: &str,
     records: &[VisualRecord],
 ) -> Result<Option<Recognition>, String> {
-    if let Some(text) = extract(path, passphrase)? {
+    let rgba = decode_oriented(path)?;
+    if let Some(text) = extract_from_rgba(&rgba, passphrase)? {
         return Ok(Some(Recognition::Embedded(text)));
     }
     if records.is_empty() {
         return Ok(None);
     }
-    let image = decode(path)?.to_rgba8();
-    Ok(find_visual_match(&image, passphrase, records).map(Recognition::Visual))
+    Ok(find_visual_match(&rgba, passphrase, records).map(Recognition::Visual))
 }
 
 fn find_visual_match(
@@ -409,28 +458,41 @@ fn find_visual_match(
         return Some(text);
     }
 
-    let mut working = query.clone();
-    let max_dimension = working.width().max(working.height());
-    if max_dimension > 480 {
-        let scale = 480.0 / max_dimension as f32;
-        let width = (working.width() as f32 * scale).round().max(1.0) as u32;
-        let height = (working.height() as f32 * scale).round().max(1.0) as u32;
-        working = image::imageops::resize(&working, width, height, FilterType::Triangle);
-    }
+    let downscale = |img: &RgbaImage| -> RgbaImage {
+        let max_dimension = img.width().max(img.height());
+        if max_dimension > 480 {
+            let scale = 480.0 / max_dimension as f32;
+            let width = (img.width() as f32 * scale).round().max(1.0) as u32;
+            let height = (img.height() as f32 * scale).round().max(1.0) as u32;
+            image::imageops::resize(img, width, height, FilterType::Triangle)
+        } else {
+            img.clone()
+        }
+    };
+    let working = downscale(query);
+    let working_flipped = downscale(&flipped);
 
     let started = Instant::now();
     for record in records.iter().rev().take(VISUAL_SEARCH_LIMIT) {
-        if record.key_hash != 0 && record.key_hash != key {
+        if record_key_mismatch(record.key_hash, key) {
             continue;
         }
         if started.elapsed() > VISUAL_SEARCH_BUDGET {
             break;
         }
-        if scan_record(&working, record) {
+        if scan_record(&working, record) || scan_record(&working_flipped, record) {
             return Some(record.text.clone());
         }
     }
     None
+}
+
+fn record_key_mismatch(record_key: u64, query_key: u64) -> bool {
+    if query_key != 0 {
+        record_key != query_key
+    } else {
+        record_key != 0
+    }
 }
 
 fn match_direct_hashes(
@@ -439,7 +501,7 @@ fn match_direct_hashes(
     records: &[VisualRecord],
 ) -> Option<String> {
     for record in records.iter().rev() {
-        if record.key_hash != 0 && record.key_hash != key {
+        if record_key_mismatch(record.key_hash, key) {
             continue;
         }
         if query_hashes.iter().any(|query_hash| {
@@ -515,6 +577,16 @@ fn scan_record(query: &RgbaImage, record: &VisualRecord) -> bool {
 }
 
 fn hash_similar(left: &VisualHash, right: &VisualHash) -> bool {
+    let is_textured = |h: &VisualHash| {
+        let d_ones = h.dhash.count_ones();
+        let p_ones = h.phash.count_ones();
+        h.phash != 0 && p_ones >= 4 && (4..=60).contains(&d_ones)
+    };
+    // Flat solid/sky/smooth-gradient regions carry no discriminating identity; reject them.
+    if !is_textured(left) || !is_textured(right) {
+        return false;
+    }
+
     let d_dist = (left.dhash ^ right.dhash).count_ones();
     let p_dist = (left.phash ^ right.phash).count_ones();
     let has_v = left.vdhash != 0 && right.vdhash != 0;
@@ -525,8 +597,6 @@ fn hash_similar(left: &VisualHash, right: &VisualHash) -> bool {
     };
 
     // 档位 A：色彩接近（原图、截图重压、轻度曝光/色温偏移）
-    // 有 vdhash 时引入双轴梯度 + DCT pHash 联合约束，误报概率压到 < 10^-14；
-    // 旧版无 vdhash 索引记录保留兼容阈值。
     let color_dist = color_distance(left.avg_rgb, right.avg_rgb);
     if has_v {
         if d_dist <= 10
@@ -542,10 +612,7 @@ fn hash_similar(left: &VisualHash, right: &VisualHash) -> bool {
     }
 
     // 档位 B：色彩无关强结构匹配（应对 LUT 重度调色、黑白化、风格滤镜、二次创作文字/贴纸叠加）
-    // 排除无纹理纯色块（phash 为全 0 或全 1），要求水平梯度 + 垂直梯度 + DCT 结构三重高度一致。
-    let non_flat =
-        left.phash != 0 && right.phash != 0 && left.phash != u64::MAX && right.phash != u64::MAX;
-    if has_v && non_flat {
+    if has_v {
         let total = d_dist + v_dist + p_dist;
         if (d_dist <= 7 && v_dist <= 7 && p_dist <= 16 && total <= 24)
             || (d_dist <= 9 && v_dist <= 9 && p_dist <= 14 && total <= 26)
@@ -712,7 +779,8 @@ fn build_payload(text: &[u8], version: u8) -> Vec<u8> {
     payload
 }
 
-fn decode(path: &Path) -> Result<DynamicImage, String> {
+fn decode_with_icc(path: &Path) -> Result<(DynamicImage, Option<Vec<u8>>), String> {
+    use image::ImageDecoder;
     let file = File::open(path).map_err(|error| format!("无法打开图片：{error}"))?;
     let mut reader = ImageReader::new(BufReader::new(file))
         .with_guessed_format()
@@ -722,18 +790,65 @@ fn decode(path: &Path) -> Result<DynamicImage, String> {
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(768 * 1024 * 1024);
     reader.limits(limits);
-    reader
-        .decode()
-        .map_err(|error| format!("无法解码图片：{error}"))
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|error| format!("无法解码图片：{error}"))?;
+    let icc = decoder.icc_profile().ok().flatten();
+    let img =
+        DynamicImage::from_decoder(decoder).map_err(|error| format!("无法解码图片：{error}"))?;
+    Ok((img, icc))
 }
 
-fn copy_metadata(source: &Path, output: &Path) -> bool {
-    let Ok(mut metadata) = little_exif::metadata::Metadata::new_from_path(source) else {
+fn decode(path: &Path) -> Result<DynamicImage, String> {
+    decode_with_icc(path).map(|(img, _)| img)
+}
+
+fn copy_metadata(source: &Path, output: &Path, out_width: u32, out_height: u32) -> bool {
+    let Ok(src_bytes) = fs::read(source) else {
         return false;
     };
-    // The pixels were already rotated into display orientation, so avoid double rotation.
+    let mut cursor = std::io::Cursor::new(&src_bytes);
+    let Some(src_ext) = little_exif::filetype::FileExtension::auto_detect(&mut cursor) else {
+        return false;
+    };
+    let Ok(mut metadata) = little_exif::metadata::Metadata::new_from_vec(&src_bytes, src_ext)
+    else {
+        return false;
+    };
+    // The pixels were already rotated into display orientation, so update orientation & dimensions.
     metadata.set_tag(little_exif::exif_tag::ExifTag::Orientation(vec![1]));
-    metadata.write_to_file(output).is_ok()
+    metadata.set_tag(little_exif::exif_tag::ExifTag::ExifImageWidth(vec![
+        out_width,
+    ]));
+    metadata.set_tag(little_exif::exif_tag::ExifTag::ExifImageHeight(vec![
+        out_height,
+    ]));
+    if metadata
+        .get_tag(&little_exif::exif_tag::ExifTag::ImageWidth(Vec::new()))
+        .next()
+        .is_some()
+    {
+        metadata.set_tag(little_exif::exif_tag::ExifTag::ImageWidth(vec![out_width]));
+    }
+    if metadata
+        .get_tag(&little_exif::exif_tag::ExifTag::ImageHeight(Vec::new()))
+        .next()
+        .is_some()
+    {
+        metadata.set_tag(little_exif::exif_tag::ExifTag::ImageHeight(vec![
+            out_height,
+        ]));
+    }
+    let Ok(mut out_bytes) = fs::read(output) else {
+        return false;
+    };
+    let out_ext = little_exif::filetype::FileExtension::PNG {
+        as_zTXt_chunk: false,
+    };
+    if metadata.write_to_vec(&mut out_bytes, out_ext).is_err() {
+        return false;
+    }
+    fs::write(output, out_bytes).is_ok()
 }
 
 fn apply_orientation(image: DynamicImage, orientation: u16) -> DynamicImage {
@@ -910,18 +1025,24 @@ fn sample_tiled_bit(
             y += TILE_SIZE;
         }
     } else {
-        // 均匀分散采样（避免单块局部遮挡干扰快速相位搜索）
-        let stride = (total / max_samples).max(1);
-        let mut idx = 0usize;
-        while count < max_samples && idx < total {
-            let r = (idx as u32) / cols;
-            let c = (idx as u32) % cols;
-            let x = x0 + c * TILE_SIZE;
-            let y = y0 + r * TILE_SIZE;
-            let bit = (rgba.get_pixel(x, y)[channel] & 1) ^ mask;
-            ones += bit as usize;
-            count += 1;
-            idx += stride;
+        // 3x3（或均匀 2D）网格采样：覆盖全图所有象限，抗局部贴纸遮挡且杜绝 rows % max_samples == 0 退化到最左列
+        let side_r = (max_samples as f32).sqrt().ceil() as usize;
+        let side_c = max_samples.div_ceil(side_r);
+        let r_cnt = rows as usize;
+        let c_cnt = cols as usize;
+        for gr in 0..side_r {
+            for gc in 0..side_c {
+                if count >= max_samples {
+                    break;
+                }
+                let r = ((gr * 2 + 1) * r_cnt / (2 * side_r)).min(r_cnt - 1);
+                let c = ((gc * 2 + 1) * c_cnt / (2 * side_c)).min(c_cnt - 1);
+                let x = x0 + (c as u32) * TILE_SIZE;
+                let y = y0 + (r as u32) * TILE_SIZE;
+                let bit = (rgba.get_pixel(x, y)[channel] & 1) ^ mask;
+                ones += bit as usize;
+                count += 1;
+            }
         }
     }
     u8::from(ones * 2 >= count)
@@ -1507,5 +1628,54 @@ mod tests {
             "expected mirrored remix match, got {matched:?}"
         );
         assert!(recognize(&remix_path, "wrong", &records).unwrap().is_none());
+    }
+
+    #[test]
+    fn tiled_lsb_survives_left_edge_strip_when_rows_multiple_of_five() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("h1280.png");
+        let output = dir.path().join("h1280.wm.png");
+        // 640x1280 => rows = 20 (multiple of 5); previously all 5 prefix samples hit col 0.
+        textured_photo(640, 1280, 3).save(&source).unwrap();
+        embed(&source, &output, "LEFT_OCCLUDED_OK", "pw").unwrap();
+
+        let mut occluded = image::open(&output).unwrap().to_rgba8();
+        for y in 0..1280 {
+            for x in 0..64 {
+                occluded.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+            }
+        }
+        let occluded_path = dir.path().join("occluded.png");
+        DynamicImage::ImageRgba8(occluded)
+            .save_with_format(&occluded_path, ImageFormat::Png)
+            .unwrap();
+        assert_eq!(
+            extract(&occluded_path, "pw").unwrap().as_deref(),
+            Some("LEFT_OCCLUDED_OK")
+        );
+    }
+
+    #[test]
+    fn flat_sky_tiles_do_not_false_match_and_wrong_passphrase_rejected() {
+        let a = VisualHash {
+            dhash: 0,
+            vdhash: 0,
+            phash: 0,
+            avg_rgb: [120, 160, 220],
+        };
+        assert!(!hash_similar(&a, &a));
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("unkeyed.png");
+        let output = dir.path().join("unkeyed.wm.png");
+        textured_photo(320, 240, 7).save(&source).unwrap();
+        let outcome = embed(&source, &output, "NO_KEY_WM", "").unwrap();
+        assert_eq!(outcome.record.key_hash, 0);
+        // Querying with a wrong passphrase must NOT match an unkeyed visual record.
+        assert!(
+            recognize(&output, "wrong", &[outcome.record])
+                .unwrap()
+                .is_none()
+        );
     }
 }

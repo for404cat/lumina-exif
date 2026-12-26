@@ -286,12 +286,20 @@ pub fn refresh_filter(
     tab.filter_dirty = false;
 }
 
-pub fn folder_groups(tab: &FolderTab) -> Vec<(PathBuf, String, usize)> {
+pub fn folder_groups(
+    tab: &FolderTab,
+    hidden_subfolders: Option<(&str, &str, &str)>,
+) -> Vec<(PathBuf, String, usize)> {
     if !tab.recursive {
         return Vec::new();
     }
     let mut counts: BTreeMap<PathBuf, usize> = BTreeMap::new();
     for entry in &tab.entries {
+        if let Some((quarantine, watermark, framed)) = hidden_subfolders
+            && path_in_hidden_subfolder(&entry.path, &tab.folder, quarantine, watermark, framed)
+        {
+            continue;
+        }
         if let Some(parent) = entry.path.parent() {
             *counts.entry(parent.to_path_buf()).or_insert(0) += 1;
         }
@@ -732,10 +740,12 @@ fn unique_quarantine_target(root: &Path, dest_root: &Path, src: &Path) -> PathBu
     base_target
 }
 
-pub fn export_manifest_csv(
+pub fn export_manifest_csv_with_progress(
     entries: &[&MediaEntry],
     include_sha256: bool,
     output: &Path,
+    done: Option<&std::sync::atomic::AtomicUsize>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<usize, String> {
     let mut lines = String::new();
     lines.push_str(if include_sha256 {
@@ -745,6 +755,9 @@ pub fn export_manifest_csv(
     });
 
     for entry in entries {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(i18n::tr("导出已取消", "Export cancelled").to_string());
+        }
         let resolution = entry.resolution_label().unwrap_or_default();
         let taken_at = entry
             .taken_at()
@@ -790,19 +803,32 @@ pub fn export_manifest_csv(
         }
         lines.push_str(&fields.join(","));
         lines.push('\n');
+        if let Some(d) = done {
+            d.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
-    fs::write(output, lines.as_bytes()).map_err(|error| format!("写入 CSV 失败：{error}"))?;
+    fs::write(output, lines.as_bytes()).map_err(|error| {
+        format!(
+            "{}{error}",
+            i18n::tr("写入 CSV 失败：", "Failed to write CSV: ")
+        )
+    })?;
     Ok(entries.len())
 }
 
-pub fn export_manifest_json(
+pub fn export_manifest_json_with_progress(
     entries: &[&MediaEntry],
     include_sha256: bool,
     output: &Path,
+    done: Option<&std::sync::atomic::AtomicUsize>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<usize, String> {
     let mut rows = Vec::with_capacity(entries.len());
     for entry in entries {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(i18n::tr("导出已取消", "Export cancelled").to_string());
+        }
         let gps = match entry.kind {
             MediaKind::Image => entry.image.as_ref().and_then(|i| i.gps),
             MediaKind::Video => entry.video.as_ref().and_then(|v| v.gps),
@@ -828,10 +854,22 @@ pub fn export_manifest_json(
             "gps": gps.map(|(lat, lon)| serde_json::json!({ "lat": lat, "lon": lon })),
             "sha256": sha256,
         }));
+        if let Some(d) = done {
+            d.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
-    let json =
-        serde_json::to_vec_pretty(&rows).map_err(|error| format!("序列化 JSON 失败：{error}"))?;
-    fs::write(output, json).map_err(|error| format!("写入 JSON 失败：{error}"))?;
+    let json = serde_json::to_vec_pretty(&rows).map_err(|error| {
+        format!(
+            "{}{error}",
+            i18n::tr("序列化 JSON 失败：", "Failed to serialize JSON: ")
+        )
+    })?;
+    fs::write(output, json).map_err(|error| {
+        format!(
+            "{}{error}",
+            i18n::tr("写入 JSON 失败：", "Failed to write JSON: ")
+        )
+    })?;
     Ok(entries.len())
 }
 
@@ -967,13 +1005,23 @@ pub fn duplicate_time_axis(
     range: (i64, i64),
     cursor: &mut f32,
 ) -> Option<usize> {
-    let seconds = timeline_axis(ui, range, cursor, "查重时间轴")?;
+    let seconds = timeline_axis(
+        ui,
+        range,
+        cursor,
+        i18n::tr("查重时间轴", "Duplicate timeline"),
+    )?;
     nearest_time_index(order, times, seconds)
 }
 
 pub fn browse_time_axis(ui: &mut Ui, tab: &mut FolderTab) -> Option<usize> {
     let range = tab.filtered_time_range?;
-    let seconds = timeline_axis(ui, range, &mut tab.browse_time_cursor, "照片时间轴")?;
+    let seconds = timeline_axis(
+        ui,
+        range,
+        &mut tab.browse_time_cursor,
+        i18n::tr("照片时间轴", "Photo timeline"),
+    )?;
     let entries = &tab.entries;
     let mut best: Option<(usize, u64)> = None;
     for (position, &index) in tab.filtered.iter().enumerate() {
@@ -1003,7 +1051,11 @@ pub fn go_duplicates_page(tab: &mut FolderTab, target: usize, total_pages: usize
     if target == tab.duplicates_page {
         tab.duplicates_scroll_top = true;
         tab.duplicates_notice = Some((
-            i18n::tr("已经是第一页", "Already on the first page").to_string(),
+            if target == 0 {
+                i18n::tr("已经是第一页", "Already on the first page").to_string()
+            } else {
+                i18n::tr("已在当前页", "Already on this page").to_string()
+            },
             now,
         ));
         return;
@@ -1614,8 +1666,18 @@ pub fn warning_card(ui: &mut Ui, title: &str, message: &str) {
 }
 
 pub fn tab_button(ui: &mut Ui, text: &str, selected: bool) -> egui::Response {
+    tab_button_enabled(ui, text, selected, true)
+}
+
+pub fn tab_button_enabled(
+    ui: &mut Ui,
+    text: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
     let p = widgets::palette(ui);
-    let response = ui.add(
+    let response = ui.add_enabled(
+        enabled,
         Button::new(
             RichText::new(text)
                 .size(12.0)
@@ -1637,7 +1699,7 @@ pub fn tab_button(ui: &mut Ui, text: &str, selected: bool) -> egui::Response {
         .corner_radius(8)
         .min_size(Vec2::new(0.0, widgets::BTN_HEIGHT)),
     );
-    if response.hovered() {
+    if enabled && response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response

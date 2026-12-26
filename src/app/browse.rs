@@ -72,10 +72,15 @@ impl ExifStudioApp {
             tab.favorites_built_at = Instant::now();
         }
         let favorite_count = tab.favorite_count;
+        let hidden_subfolders = self.settings.hide_output_subfolders.then_some((
+            self.settings.quarantine_folder.as_str(),
+            self.settings.watermark_folder.as_str(),
+            self.settings.frame_folder.as_str(),
+        ));
         if tab.folder_groups_dirty
             && (!tab.scanning || tab.folder_groups_built_at.elapsed() >= SCAN_CHIP_INTERVAL)
         {
-            tab.folder_group_cache = folder_groups(tab);
+            tab.folder_group_cache = folder_groups(tab, hidden_subfolders);
             tab.folder_groups_dirty = false;
             tab.folder_groups_built_at = Instant::now();
         }
@@ -141,7 +146,6 @@ impl ExifStudioApp {
                         ))
                         .clicked()
                         {
-                            tab.recursive = !tab.recursive;
                             recursive_changed = true;
                         }
                     },
@@ -266,7 +270,19 @@ impl ExifStudioApp {
                         });
                     sort_changed = photo_sort != self.settings.photo_sort;
                     ui.add_space(4.0);
-                    let width = (ui.available_width() - 4.0).max(52.0);
+                    if ui
+                        .add(
+                            Button::new(RichText::new("−").size(12.5).color(p.muted))
+                                .frame(false)
+                                .min_size(Vec2::new(16.0, 20.0)),
+                        )
+                        .hover_tip(i18n::tr("缩小缩略图", "Smaller thumbnails"))
+                        .clicked()
+                    {
+                        zoom = (zoom - 0.15).clamp(0.0, 1.0);
+                        zoom_commit = true;
+                    }
+                    let width = (ui.available_width() - 24.0).max(40.0);
                     let (rect, response) =
                         ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::click_and_drag());
                     if response.hovered() {
@@ -298,6 +314,18 @@ impl ExifStudioApp {
                     }
                     response
                         .hover_tip(i18n::tr("缩放缩略图网格大小", "Adjust thumbnail grid size"));
+                    if ui
+                        .add(
+                            Button::new(RichText::new("+").size(12.5).color(p.muted))
+                                .frame(false)
+                                .min_size(Vec2::new(16.0, 20.0)),
+                        )
+                        .hover_tip(i18n::tr("放大缩略图", "Larger thumbnails"))
+                        .clicked()
+                    {
+                        zoom = (zoom + 0.15).clamp(0.0, 1.0);
+                        zoom_commit = true;
+                    }
                 });
 
                 let folder_groups_list = std::mem::take(&mut tab.folder_group_cache);
@@ -516,14 +544,14 @@ impl ExifStudioApp {
             self.settings_draft.thumbnail_zoom = zoom;
         }
         if zoom_commit {
-            self.settings.save();
+            self.save_settings();
         }
         if sort_changed {
             self.settings.photo_sort = photo_sort;
             if self.show_settings {
                 self.settings_draft.photo_sort = photo_sort;
             }
-            self.settings.save();
+            self.save_settings();
             for item in &mut self.tabs {
                 item.filter_dirty = true;
                 item.reset_list_scroll = true;
@@ -533,7 +561,17 @@ impl ExifStudioApp {
             root.ctx().request_repaint();
         }
         if select_all {
-            tab.select_all_filtered();
+            if tab.edit_is_dirty() {
+                self.set_toast(
+                    super::ToastKind::Info,
+                    i18n::tr(
+                        "当前有未保存的单图修改，请先保存或撤销后再全选",
+                        "Save or revert your unsaved edits before selecting all",
+                    ),
+                );
+            } else {
+                tab.select_all_filtered();
+            }
         }
         if clear_multi {
             if let Some(primary) = tab.selected.clone() {
@@ -580,7 +618,8 @@ impl ExifStudioApp {
                 }
                 TileClick::Double(path) => {
                     self.load_selection(tab, &path, true);
-                    if let Some(entry) = tab.entry_by_path(&path)
+                    if self.pending_action.is_none()
+                        && let Some(entry) = tab.entry_by_path(&path)
                         && entry.kind == MediaKind::Image
                     {
                         tab.lightbox = Some(LightboxState::default());
@@ -588,7 +627,18 @@ impl ExifStudioApp {
                 }
             }
         }
-        if rescan || recursive_changed {
+        if recursive_changed {
+            if tab.edit_is_dirty() {
+                self.pending_action = Some(super::PendingAction {
+                    tab_id: tab.id,
+                    action: TabAction::ToggleRecursive,
+                });
+            } else {
+                tab.recursive = !tab.recursive;
+                let select = tab.selected.clone();
+                self.scan_tab(tab, true, select);
+            }
+        } else if rescan {
             let select = tab.selected.clone();
             if tab.edit_is_dirty() {
                 self.pending_action = Some(super::PendingAction {
@@ -1055,7 +1105,15 @@ pub(super) fn photo_tile(
         star_label.to_string()
     } else if check_hovered {
         if in_selection_set {
-            i18n::tr("从多选中取消", "Remove from selection").to_string()
+            if multi_mode {
+                i18n::tr("从多选中取消", "Remove from selection").to_string()
+            } else {
+                i18n::tr(
+                    "当前选中项（点击其他照片复选框可多选）",
+                    "Selected (click other checkboxes to multi-select)",
+                )
+                .to_string()
+            }
         } else {
             i18n::tr("加入多选（Ctrl+点击）", "Add to selection (Ctrl+Click)").to_string()
         }

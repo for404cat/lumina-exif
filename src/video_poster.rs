@@ -1,7 +1,85 @@
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use image::DynamicImage;
+
+const POSTER_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(unix)]
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Vec<u8>, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| format!("无法启动外部命令：{error}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取外部命令输出".to_string())?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader.join().unwrap_or_default();
+                if status.success() && !bytes.is_empty() {
+                    return Ok(bytes);
+                }
+                return Err("外部命令未能提取视频封面".to_string());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return Err("提取视频封面超时".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(format!("等待外部命令失败：{error}"));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn run_status_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<bool, String> {
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| format!("无法启动外部命令：{error}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.success()),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("提取视频封面超时".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待外部命令失败：{error}"));
+            }
+        }
+    }
+}
 
 /// Extract a poster frame for a video. On Windows the shell thumbnail cache is
 /// used (it handles hardware codecs without shipping one); macOS falls back to
@@ -66,7 +144,8 @@ fn ffmpeg(path: &Path, size: u32) -> Result<DynamicImage, String> {
     all(unix, not(target_os = "macos"))
 ))]
 fn ffmpeg_at(path: &Path, size: u32, seek: &str) -> Result<DynamicImage, String> {
-    let filter = format!("scale='min({size},iw)':-2");
+    let filter =
+        format!("scale='if(gt(iw,ih),min({size},iw),-2)':'if(gt(iw,ih),-2,min({size},ih))'");
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-v", "error", "-ss", seek, "-i"])
         .arg(path)
@@ -86,59 +165,48 @@ fn ffmpeg_at(path: &Path, size: u32, seek: &str) -> Result<DynamicImage, String>
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let output = cmd
-        .output()
-        .map_err(|error| format!("未找到 ffmpeg：{error}"))?;
-    if !output.status.success() || output.stdout.is_empty() {
-        return Err("ffmpeg 未能提取视频封面".to_string());
-    }
-    read_image(&output.stdout)
+    let stdout = run_with_timeout(&mut cmd, POSTER_TIMEOUT)?;
+    read_image(&stdout)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn ffmpeg_thumbnailer(path: &Path, size: u32) -> Result<DynamicImage, String> {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let target = std::env::temp_dir().join(format!(
-        "exif-studio-poster-{}-{}.png",
+        "exif-studio-poster-{}-{seq}.png",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|value| value.as_nanos())
-            .unwrap_or(0)
     ));
-    let output = Command::new("ffmpegthumbnailer")
-        .arg("-i")
+    let mut cmd = Command::new("ffmpegthumbnailer");
+    cmd.arg("-i")
         .arg(path)
         .args(["-s", &size.to_string(), "-o"])
-        .arg(&target)
-        .output()
-        .map_err(|error| format!("未找到 ffmpegthumbnailer：{error}"))?;
-    if !output.status.success() {
-        return Err("ffmpegthumbnailer 未能提取视频封面".to_string());
-    }
-    let bytes = std::fs::read(&target).map_err(|error| format!("无法读取视频封面：{error}"))?;
+        .arg(&target);
+    let res = (|| {
+        let ok = run_status_with_timeout(&mut cmd, POSTER_TIMEOUT)?;
+        if !ok {
+            return Err("ffmpegthumbnailer 未能提取视频封面".to_string());
+        }
+        let bytes = std::fs::read(&target).map_err(|error| format!("无法读取视频封面：{error}"))?;
+        read_image(&bytes)
+    })();
     let _ = std::fs::remove_file(&target);
-    read_image(&bytes)
+    res
 }
 
 #[cfg(target_os = "macos")]
 fn quicklook(path: &Path, size: u32) -> Result<DynamicImage, String> {
-    let directory = std::env::temp_dir().join(format!(
-        "exif-studio-ql-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|value| value.as_nanos())
-            .unwrap_or(0)
-    ));
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let directory =
+        std::env::temp_dir().join(format!("exif-studio-ql-{}-{seq}", std::process::id(),));
     std::fs::create_dir_all(&directory).map_err(|error| format!("无法创建临时目录：{error}"))?;
-    let output = Command::new("qlmanage")
-        .args(["-t", "-s", &size.to_string(), "-o"])
+    let mut cmd = Command::new("qlmanage");
+    cmd.args(["-t", "-s", &size.to_string(), "-o"])
         .arg(&directory)
-        .arg(path)
-        .output()
-        .map_err(|error| format!("无法启动 Quick Look：{error}"))?;
+        .arg("--")
+        .arg(path);
     let result = (|| {
-        if !output.status.success() {
+        let ok = run_status_with_timeout(&mut cmd, POSTER_TIMEOUT)?;
+        if !ok {
             return Err("Quick Look 未能生成视频封面".to_string());
         }
         let entry = std::fs::read_dir(&directory)
@@ -163,7 +231,7 @@ mod windows_shell {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
-        DeleteObject, GetDC, GetDIBits, GetObjectW, HGDIOBJ, ReleaseDC, SelectObject,
+        DeleteObject, GetDC, GetDIBits, GetObjectW, HGDIOBJ, ReleaseDC,
     };
     use windows::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, IBindCtx,
@@ -188,7 +256,8 @@ mod windows_shell {
             let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
             let _guard = ComGuard(initialized);
             let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-            let wide = HSTRING::from(absolute.to_string_lossy().as_ref());
+            let cleaned = crate::platform::clean_windows_path(&absolute);
+            let wide = HSTRING::from(cleaned);
             let factory: IShellItemImageFactory =
                 SHCreateItemFromParsingName(&wide, None::<&IBindCtx>)
                     .map_err(|error| format!("Shell 缩略图不可用：{error}"))?;
@@ -228,7 +297,6 @@ mod windows_shell {
 
             let screen = GetDC(None);
             let memory = CreateCompatibleDC(Some(screen));
-            let previous = SelectObject(memory, HGDIOBJ(bitmap.0));
             let mut header = BITMAPINFO::default();
             header.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
             header.bmiHeader.biWidth = width;
@@ -238,6 +306,7 @@ mod windows_shell {
             header.bmiHeader.biCompression = BI_RGB.0;
 
             let mut pixels = vec![0u8; width as usize * height as usize * 4];
+            // Per Win32 contract, bitmap must NOT be selected into memory DC during GetDIBits.
             let lines = GetDIBits(
                 memory,
                 bitmap,
@@ -247,7 +316,6 @@ mod windows_shell {
                 &mut header,
                 DIB_RGB_COLORS,
             );
-            SelectObject(memory, previous);
             let _ = DeleteDC(memory);
             ReleaseDC(None, screen);
             let _ = DeleteObject(HGDIOBJ(bitmap.0));
@@ -257,9 +325,7 @@ mod windows_shell {
             }
             for pixel in pixels.chunks_exact_mut(4) {
                 pixel.swap(0, 2);
-                if pixel[3] == 0 {
-                    pixel[3] = 255;
-                }
+                pixel[3] = 255;
             }
             RgbaImage::from_raw(width as u32, height as u32, pixels)
                 .map(DynamicImage::ImageRgba8)

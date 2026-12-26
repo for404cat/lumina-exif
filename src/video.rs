@@ -17,9 +17,8 @@ struct BmffBox<'a> {
 
 pub fn read_video_info(path: &Path) -> (VideoInfo, Option<String>) {
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let container = read_container(path);
-    let moov = match read_moov(path) {
-        Ok(moov) => moov,
+    let (container, moov) = match read_container_and_moov(path) {
+        Ok(res) => res,
         Err(err) => return (VideoInfo::default(), Some(err)),
     };
     match parse_moov(&moov, file_size) {
@@ -31,12 +30,57 @@ pub fn read_video_info(path: &Path) -> (VideoInfo, Option<String>) {
     }
 }
 
-fn read_container(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let mut buffer = vec![0u8; 4096];
-    let read = file.read(&mut buffer).ok()?;
-    buffer.truncate(read);
-    let brand = boxes(&buffer)
+fn read_container_and_moov(path: &Path) -> Result<(Option<String>, Vec<u8>), String> {
+    let mut file = File::open(path).map_err(|e| format!("无法打开视频：{e}"))?;
+    let length = file
+        .metadata()
+        .map_err(|e| format!("无法读取文件信息：{e}"))?
+        .len();
+
+    let mut head_buf = vec![0u8; (length as usize).min(4096)];
+    let read = file.read(&mut head_buf).map_err(|e| e.to_string())?;
+    head_buf.truncate(read);
+    let container = container_label_from_head(path, &head_buf);
+
+    let mut pos = 0u64;
+    while pos + 8 <= length {
+        file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
+        let mut head = [0u8; 8];
+        file.read_exact(&mut head).map_err(|e| e.to_string())?;
+        let size32 = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64;
+        let kind = [head[4], head[5], head[6], head[7]];
+        let (header_len, box_size) = match size32 {
+            0 => (8u64, length - pos),
+            1 => {
+                if pos + 16 > length {
+                    break;
+                }
+                let mut large = [0u8; 8];
+                file.read_exact(&mut large).map_err(|e| e.to_string())?;
+                (16u64, u64::from_be_bytes(large))
+            }
+            n => (8u64, n),
+        };
+        if box_size < header_len || pos.saturating_add(box_size) > length {
+            break;
+        }
+        if &kind == b"moov" {
+            let body_len = box_size - header_len;
+            if body_len > MAX_MOOV_SIZE {
+                return Err("moov 数据过大，已跳过解析".to_string());
+            }
+            let mut body = vec![0u8; body_len as usize];
+            file.read_exact(&mut body).map_err(|e| e.to_string())?;
+            return Ok((container, body));
+        }
+        pos = pos.saturating_add(box_size);
+    }
+
+    Err("文件中未找到 MP4/MOV 的 moov 元数据".to_string())
+}
+
+fn container_label_from_head(path: &Path, buffer: &[u8]) -> Option<String> {
+    let brand = boxes(buffer)
         .into_iter()
         .find(|item| &item.kind == b"ftyp")
         .and_then(|item| {
@@ -67,47 +111,6 @@ fn read_container(path: &Path) -> Option<String> {
         "" => None,
         other => Some(other.to_string()),
     }
-}
-
-fn read_moov(path: &Path) -> Result<Vec<u8>, String> {
-    let mut file = File::open(path).map_err(|e| format!("无法打开视频：{e}"))?;
-    let length = file
-        .metadata()
-        .map_err(|e| format!("无法读取文件信息：{e}"))?
-        .len();
-    let mut pos = 0u64;
-
-    while pos + 8 <= length {
-        file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
-        let mut head = [0u8; 8];
-        file.read_exact(&mut head).map_err(|e| e.to_string())?;
-        let size32 = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64;
-        let kind = [head[4], head[5], head[6], head[7]];
-        let (header_len, box_size) = match size32 {
-            0 => (8u64, length - pos),
-            1 => {
-                let mut large = [0u8; 8];
-                file.read_exact(&mut large).map_err(|e| e.to_string())?;
-                (16u64, u64::from_be_bytes(large))
-            }
-            n => (8u64, n),
-        };
-        if box_size < header_len || pos.saturating_add(box_size) > length {
-            break;
-        }
-        if &kind == b"moov" {
-            let body_len = box_size - header_len;
-            if body_len > MAX_MOOV_SIZE {
-                return Err("moov 数据过大，已跳过解析".to_string());
-            }
-            let mut body = vec![0u8; body_len as usize];
-            file.read_exact(&mut body).map_err(|e| e.to_string())?;
-            return Ok(body);
-        }
-        pos = pos.saturating_add(box_size);
-    }
-
-    Err("文件中未找到 MP4/MOV 的 moov 元数据".to_string())
 }
 
 fn parse_moov(moov: &[u8], file_size: u64) -> Result<VideoInfo, String> {
@@ -260,6 +263,7 @@ fn parse_trak(trak: &[u8]) -> Option<TrackInfo> {
             }
             b"mdia" => {
                 let mdia_body = child.body;
+                let mut stts_body: Option<&[u8]> = None;
                 for media in boxes(mdia_body) {
                     match &media.kind {
                         b"mdhd" => {
@@ -291,8 +295,8 @@ fn parse_trak(trak: &[u8]) -> Option<TrackInfo> {
                                             stsd_width = parsed.width;
                                             stsd_height = parsed.height;
                                         }
-                                        b"stts" if kind == TrackKind::Video => {
-                                            fps = parse_stts_fps(stbl.body, mdia_body);
+                                        b"stts" => {
+                                            stts_body = Some(stbl.body);
                                         }
                                         _ => {}
                                     }
@@ -301,6 +305,11 @@ fn parse_trak(trak: &[u8]) -> Option<TrackInfo> {
                         }
                         _ => {}
                     }
+                }
+                if kind == TrackKind::Video
+                    && let Some(stts) = stts_body
+                {
+                    fps = parse_stts_fps(stts, mdia_body);
                 }
             }
             _ => {}
@@ -343,20 +352,22 @@ fn parse_mvhd_like(body: &[u8]) -> Option<VideoHeader> {
         }
         let creation = u64::from_be_bytes(body[4..12].try_into().ok()?);
         let timescale = u32::from_be_bytes(body[20..24].try_into().ok()?);
-        let duration = u64::from_be_bytes(body[24..32].try_into().ok()?);
+        let raw_duration = u64::from_be_bytes(body[24..32].try_into().ok()?);
+        let duration = (raw_duration != u64::MAX).then_some(raw_duration);
         Some(VideoHeader {
             creation: Some(creation as i64),
             timescale: Some(timescale),
-            duration: Some(duration),
+            duration,
         })
     } else {
         let creation = u32::from_be_bytes(body[4..8].try_into().ok()?);
         let timescale = u32::from_be_bytes(body[12..16].try_into().ok()?);
-        let duration = u32::from_be_bytes(body[16..20].try_into().ok()?);
+        let raw_duration = u32::from_be_bytes(body[16..20].try_into().ok()?);
+        let duration = (raw_duration != u32::MAX).then_some(raw_duration as u64);
         Some(VideoHeader {
             creation: Some(creation as i64),
             timescale: Some(timescale),
-            duration: Some(duration as u64),
+            duration,
         })
     }
 }
@@ -369,13 +380,28 @@ fn parse_tkhd(body: &[u8]) -> TrackDimensions {
     let version = body[0];
     let offset = if version == 1 { 88 } else { 76 };
     if body.len() >= offset + 8 {
-        let w = u32::from_be_bytes(body[offset..offset + 4].try_into().unwrap());
-        let h = u32::from_be_bytes(body[offset + 4..offset + 8].try_into().unwrap());
+        let raw_w = u32::from_be_bytes(body[offset..offset + 4].try_into().unwrap()) >> 16;
+        let raw_h = u32::from_be_bytes(body[offset + 4..offset + 8].try_into().unwrap()) >> 16;
+        let rotated_90 = if offset >= 36 {
+            let m = &body[offset - 36..offset];
+            let a = i32::from_be_bytes(m[0..4].try_into().unwrap());
+            let b = i32::from_be_bytes(m[4..8].try_into().unwrap());
+            let c = i32::from_be_bytes(m[12..16].try_into().unwrap());
+            let d = i32::from_be_bytes(m[16..20].try_into().unwrap());
+            a == 0 && d == 0 && b != 0 && c != 0
+        } else {
+            false
+        };
+        let (w, h) = if rotated_90 {
+            (raw_h, raw_w)
+        } else {
+            (raw_w, raw_h)
+        };
         if w > 0 {
-            dims.width = Some(w >> 16);
+            dims.width = Some(w);
         }
         if h > 0 {
-            dims.height = Some(h >> 16);
+            dims.height = Some(h);
         }
     }
     dims
@@ -435,37 +461,42 @@ fn parse_stts_fps(stts: &[u8], mdia: &[u8]) -> Option<f64> {
         return None;
     }
     let count = u32::from_be_bytes(stts[4..8].try_into().ok()?) as usize;
-    let mut total_samples = 0u64;
-    let mut total_ticks = 0u64;
+    let mut total_samples = 0u128;
+    let mut total_ticks = 0u128;
     let mut pos = 8;
     for _ in 0..count {
         if pos + 8 > stts.len() {
             break;
         }
-        let samples = u32::from_be_bytes(stts[pos..pos + 4].try_into().ok()?) as u64;
-        let delta = u32::from_be_bytes(stts[pos + 4..pos + 8].try_into().ok()?) as u64;
-        total_samples += samples;
-        total_ticks += samples * delta;
+        let samples = u32::from_be_bytes(stts[pos..pos + 4].try_into().ok()?) as u128;
+        let delta = u32::from_be_bytes(stts[pos + 4..pos + 8].try_into().ok()?) as u128;
+        total_samples = total_samples.saturating_add(samples);
+        total_ticks = total_ticks.saturating_add(samples.saturating_mul(delta));
         pos += 8;
     }
-    if total_ticks == 0 {
+    if total_ticks == 0 || total_samples == 0 {
         return None;
     }
     let fps = total_samples as f64 * timescale as f64 / total_ticks as f64;
     if fps.is_finite() && fps > 0.0 {
-        Some((fps * 100.0).round() / 100.0)
+        let rounded = (fps * 100.0).round() / 100.0;
+        (rounded > 0.0).then_some(rounded)
     } else {
         None
     }
 }
 
 fn collect_meta(body: &[u8], tags: &mut Vec<(String, String)>) {
-    let content = if body.len() >= 8 && looks_like_boxes(&body[4..]) {
+    let content = if looks_like_boxes(body)
+        && body
+            .get(4..8)
+            .is_some_and(|k| matches!(k, b"hdlr" | b"keys" | b"ilst"))
+    {
+        body
+    } else if body.len() >= 12 && looks_like_boxes(&body[4..]) {
         &body[4..]
     } else if looks_like_boxes(body) {
         body
-    } else if body.len() > 4 {
-        &body[4..]
     } else {
         return;
     };
@@ -524,7 +555,7 @@ fn parse_ilst_item(body: &[u8]) -> Option<String> {
         if &child.kind != b"data" || child.body.len() < 8 {
             continue;
         }
-        let data_type = u32::from_be_bytes(child.body[0..4].try_into().ok()?);
+        let data_type = u32::from_be_bytes(child.body[0..4].try_into().ok()?) & 0x00FF_FFFF;
         let payload = &child.body[8..];
         return match data_type {
             1 | 0 => Some(
@@ -544,7 +575,18 @@ fn parse_ilst_item(body: &[u8]) -> Option<String> {
                 .trim()
                 .to_string(),
             ),
-            21 | 22 if payload.len() <= 8 => {
+            21 if !payload.is_empty() && payload.len() <= 8 => {
+                let sign_byte = if payload[0] & 0x80 != 0 { 0xFF } else { 0x00 };
+                let mut value = 0i64;
+                for _ in payload.len()..8 {
+                    value = (value << 8) | sign_byte as i64;
+                }
+                for byte in payload {
+                    value = (value << 8) | *byte as i64;
+                }
+                Some(value.to_string())
+            }
+            22 if !payload.is_empty() && payload.len() <= 8 => {
                 let mut value = 0u64;
                 for byte in payload {
                     value = (value << 8) | *byte as u64;
@@ -582,8 +624,19 @@ fn collect_udta(body: &[u8], tags: &mut Vec<(String, String)>) {
 }
 
 fn parse_udta_text(body: &[u8]) -> Option<String> {
+    if let Some(nested) = parse_ilst_item(body)
+        && !nested.is_empty()
+    {
+        return Some(nested);
+    }
     if body.len() > 4 {
-        let text = String::from_utf8_lossy(&body[4..])
+        let declared_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+        let text_bytes = if declared_len > 0 && 4 + declared_len <= body.len() {
+            &body[4..4 + declared_len]
+        } else {
+            &body[4..]
+        };
+        let text = String::from_utf8_lossy(text_bytes)
             .trim_end_matches('\0')
             .trim()
             .to_string();
@@ -645,7 +698,17 @@ fn looks_like_boxes(buf: &[u8]) -> bool {
     }
     let size = u32::from_be_bytes(buf[0..4].try_into().unwrap());
     let kind = [buf[4], buf[5], buf[6], buf[7]];
-    (size == 0 || size >= 8) && kind.iter().all(|b| b.is_ascii_graphic() || *b == 0)
+    let valid_size = match size {
+        0 => true,
+        1 => {
+            buf.len() >= 16 && {
+                let large = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+                large >= 16 && large <= buf.len() as u64
+            }
+        }
+        n => n >= 8 && (n as usize) <= buf.len(),
+    };
+    valid_size && kind.iter().all(|b| b.is_ascii_graphic() || *b == 0)
 }
 
 fn fourcc(kind: &[u8; 4]) -> String {
@@ -742,7 +805,10 @@ fn parse_iso_datetime(value: &str) -> Option<NaiveDateTime> {
 }
 
 fn parse_iso6709(value: &str) -> Option<(f64, f64)> {
-    let text = value.trim().trim_end_matches('/');
+    let mut text = value.trim().trim_end_matches('/');
+    if let Some((coords, _crs)) = text.split_once("CRS") {
+        text = coords;
+    }
     if text.is_empty() {
         return None;
     }
@@ -750,6 +816,9 @@ fn parse_iso6709(value: &str) -> Option<(f64, f64)> {
     let mut current = String::new();
     for (index, ch) in text.chars().enumerate() {
         if (ch == '+' || ch == '-') && index > 0 {
+            if current.ends_with(['e', 'E']) {
+                return None;
+            }
             parts.push(current.clone());
             current.clear();
         }
@@ -761,7 +830,11 @@ fn parse_iso6709(value: &str) -> Option<(f64, f64)> {
     }
     let lat: f64 = parts[0].parse().ok()?;
     let lon: f64 = parts[1].parse().ok()?;
-    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+    {
         return None;
     }
     Some((lat, lon))
@@ -911,5 +984,65 @@ mod tests {
         assert_eq!(info.make.as_deref(), Some("Apple"));
         assert_eq!(info.model.as_deref(), Some("iPhone 16 Pro"));
         assert_eq!(info.duration_secs, Some(5.0));
+    }
+
+    #[test]
+    fn parses_quicktime_non_fullbox_meta_and_rotated_tkhd() {
+        fn make_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out
+        }
+
+        let mut tags = Vec::new();
+        let hdlr = make_box(b"hdlr", &[0u8; 24]);
+        let mut keys_body = vec![0u8, 0, 0, 0, 0, 0, 0, 1];
+        let key_name = b"com.apple.quicktime.make";
+        keys_body.extend_from_slice(&((key_name.len() + 8) as u32).to_be_bytes());
+        keys_body.extend_from_slice(b"mdta");
+        keys_body.extend_from_slice(key_name);
+        let keys = make_box(b"keys", &keys_body);
+        let mut data = vec![0u8, 0, 0, 1, 0, 0, 0, 0];
+        data.extend_from_slice(b"Apple");
+        let item = make_box(&1u32.to_be_bytes(), &make_box(b"data", &data));
+        let ilst = make_box(b"ilst", &item);
+        let mut plain_meta = Vec::new();
+        plain_meta.extend_from_slice(&hdlr);
+        plain_meta.extend_from_slice(&keys);
+        plain_meta.extend_from_slice(&ilst);
+        collect_meta(&plain_meta, &mut tags);
+        assert!(tags.iter().any(|(k, v)| k == "设备品牌" && v == "Apple"));
+
+        // tkhd v0 rotated 90 deg: matrix a=0, b=0x00010000, c=0xFFFF0000, d=0
+        let mut tkhd = vec![0u8; 84];
+        tkhd[40..44].copy_from_slice(&0i32.to_be_bytes());
+        tkhd[44..48].copy_from_slice(&0x0001_0000i32.to_be_bytes());
+        tkhd[52..56].copy_from_slice(&(-0x0001_0000i32).to_be_bytes());
+        tkhd[56..60].copy_from_slice(&0i32.to_be_bytes());
+        tkhd[76..80].copy_from_slice(&(1920u32 << 16).to_be_bytes());
+        tkhd[80..84].copy_from_slice(&(1080u32 << 16).to_be_bytes());
+        let dims = parse_tkhd(&tkhd);
+        assert_eq!(dims.width, Some(1080));
+        assert_eq!(dims.height, Some(1920));
+    }
+
+    #[test]
+    fn stts_fps_does_not_overflow_u64() {
+        let mut mdhd = vec![0u8; 20];
+        mdhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        let mut mdia = Vec::new();
+        mdia.extend_from_slice(&((mdhd.len() + 8) as u32).to_be_bytes());
+        mdia.extend_from_slice(b"mdhd");
+        mdia.extend_from_slice(&mdhd);
+
+        let mut stts = vec![0u8, 0, 0, 0, 0, 0, 0, 2];
+        for _ in 0..2 {
+            stts.extend_from_slice(&u32::MAX.to_be_bytes());
+            stts.extend_from_slice(&u32::MAX.to_be_bytes());
+        }
+        let fps = parse_stts_fps(&stts, &mdia);
+        assert!(fps.is_none_or(|v| v.is_finite() && v > 0.0));
     }
 }

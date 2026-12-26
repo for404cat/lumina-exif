@@ -13,6 +13,29 @@ fn main() -> eframe::Result<()> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Lumina EXIF v{}\n\
+                     Usage: exif-studio [OPTIONS] [PATH...]\n\n\
+                     Options:\n\
+                       --stats              Open Analytics view\n\
+                       --duplicates         Open Duplicates view\n\
+                       --studio, --watermark Open Frames & Marks studio\n\
+                       --settings[=TAB]     Open Settings (general|perf|workflow|api)\n\
+                       --light | --dark     Temporary theme override (non-persistent)\n\
+                       --zh | --en          Temporary language override (non-persistent)\n\
+                       --lang <CODE>        Temporary language override (zh-CN|en)\n\
+                       --vulkan             Use Vulkan backend instead of DX12 on Windows\n\
+                       -V, --version        Print version and exit\n\
+                       -h, --help           Print this help message and exit",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("Lumina EXIF v{}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             "--stats" => launch.initial_view = Some(ViewTab::Stats),
             "--duplicates" => launch.initial_view = Some(ViewTab::Duplicates),
             "--studio" | "--watermark" => launch.initial_view = Some(ViewTab::Studio),
@@ -38,16 +61,16 @@ fn main() -> eframe::Result<()> {
                     launch.lang_override = Some(lang);
                 }
             }
-            _ if !arg.starts_with('-') && launch.initial.is_none() => {
-                launch.initial = Some(PathBuf::from(arg));
+            _ if !arg.starts_with('-') => {
+                launch.initial_paths.push(PathBuf::from(arg));
             }
             _ => {}
         }
     }
 
-    let initial_lang = launch
-        .lang_override
-        .unwrap_or_else(|| Settings::load().language);
+    let settings = Settings::load();
+    let initial_lang = launch.lang_override.unwrap_or(settings.language);
+    launch.initial_settings = Some(settings);
     i18n::set(initial_lang);
 
     // Windows 上强制优先原生 DX12（避免 Intel Arc Vulkan ICD 与 DWM 合成失步导致拖动撕裂/闪黑和 3D 自旋）；

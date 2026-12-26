@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::Duration;
+use std::time::Instant;
 
 use chrono::{DateTime, Local};
 use walkdir::WalkDir;
@@ -303,11 +304,9 @@ fn build_entry(
 }
 
 fn file_times(metadata: &std::fs::Metadata) -> (Option<DateTime<Local>>, i64) {
-    let modified_system = metadata.modified().ok();
-    let modified = modified_system.map(DateTime::<Local>::from);
-    let modified_ns = modified_system
-        .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
-        .map(|value| value.as_nanos() as i64)
+    let modified = metadata.modified().ok().map(DateTime::<Local>::from);
+    let modified_ns = modified
+        .and_then(|value| value.timestamp_nanos_opt())
         .unwrap_or(0);
     (modified, modified_ns)
 }

@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -16,6 +16,7 @@ use crate::model::{MediaEntry, MediaKind, format_datetime};
 const DEFAULT_LIMIT: usize = 200;
 const MAX_LIMIT: usize = 1000;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT_API_REQUESTS: usize = 8;
 
 #[derive(Clone, Serialize)]
 pub struct ApiFile {
@@ -201,7 +202,8 @@ impl ApiRegistry {
             None => guard.iter().collect(),
         };
         let needle = query.to_lowercase();
-        let mut matched = Vec::new();
+        let mut total = 0usize;
+        let mut files = Vec::new();
         for item in folders {
             for file in &item.files {
                 if let Some(kind) = kind
@@ -212,19 +214,14 @@ impl ApiRegistry {
                 if !needle.is_empty() && !matches_query(file, &needle) {
                     continue;
                 }
-                matched.push(file.clone());
+                if total >= offset && files.len() < limit {
+                    let mut cloned = file.clone();
+                    cloned.annotation = annotations.get(Path::new(&cloned.path));
+                    files.push(cloned);
+                }
+                total += 1;
             }
         }
-        let total = matched.len();
-        let files = matched
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .map(|mut f| {
-                f.annotation = annotations.get(Path::new(&f.path));
-                f
-            })
-            .collect();
         Some((total, files))
     }
 
@@ -244,7 +241,7 @@ impl ApiRegistry {
             })
     }
 
-    fn contains_path(&self, path: &str) -> bool {
+    fn resolve_path(&self, path: &str) -> Option<String> {
         let guard = self
             .folders
             .read()
@@ -252,7 +249,8 @@ impl ApiRegistry {
         guard
             .iter()
             .flat_map(|folder| folder.files.iter())
-            .any(|file| same_path_str(&file.path, path))
+            .find(|file| same_path_str(&file.path, path))
+            .map(|file| file.path.clone())
     }
 }
 
@@ -299,6 +297,7 @@ impl AnnotationPostBody {
 }
 
 pub struct ApiServer {
+    server: Arc<Server>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
     pub port: u16,
@@ -313,29 +312,59 @@ impl ApiServer {
         registry: Arc<ApiRegistry>,
         annotations: Arc<AnnotationStore>,
     ) -> Result<Self, String> {
-        let server = Server::http(("127.0.0.1", port))
-            .map_err(|error| format!("无法监听 127.0.0.1:{port}：{error}"))?;
+        let server = Arc::new(
+            Server::http(("127.0.0.1", port))
+                .map_err(|error| format!("无法监听 127.0.0.1:{port}：{error}"))?,
+        );
+        let thread_server = server.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
+        let inflight = Arc::new(AtomicUsize::new(0));
         let join = std::thread::Builder::new()
             .name("exif-api".to_string())
             .spawn(move || {
                 while !thread_stop.load(Ordering::Relaxed) {
-                    match server.recv_timeout(Duration::from_millis(250)) {
-                        Ok(Some(request)) => handle_request(
-                            request,
-                            &token,
-                            allow_annotations_write,
-                            &registry,
-                            &annotations,
-                        ),
-                        Ok(None) => {}
+                    let request = match thread_server.recv() {
+                        Ok(req) => req,
                         Err(_) => break,
+                    };
+                    if thread_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let current = inflight.fetch_add(1, Ordering::AcqRel);
+                    if current >= MAX_CONCURRENT_API_REQUESTS {
+                        inflight.fetch_sub(1, Ordering::AcqRel);
+                        respond_json(
+                            request,
+                            503,
+                            &serde_json::json!({"error": "busy: too many concurrent requests"}),
+                        );
+                        continue;
+                    }
+                    let tok = token.clone();
+                    let reg = registry.clone();
+                    let ann = annotations.clone();
+                    let count = inflight.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("exif-api-req".to_string())
+                        .spawn(move || {
+                            struct Decrement(Arc<AtomicUsize>);
+                            impl Drop for Decrement {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::AcqRel);
+                                }
+                            }
+                            let _guard = Decrement(count);
+                            handle_request(request, &tok, allow_annotations_write, &reg, &ann);
+                        });
+                    if spawned.is_err() {
+                        inflight.fetch_sub(1, Ordering::AcqRel);
                     }
                 }
             })
             .map_err(|error| format!("无法启动 API 线程：{error}"))?;
         Ok(Self {
+            server,
             stop,
             join: Some(join),
             port,
@@ -347,6 +376,7 @@ impl ApiServer {
 impl Drop for ApiServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.server.unblock();
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -403,11 +433,32 @@ fn handle_request(
             respond_json(request, 200, &registry.selection(annotations))
         }
         (Method::Get, "/v1/files") => {
-            let folder = query.get("folder").and_then(|value| value.parse().ok());
-            let kind = query
-                .get("kind")
-                .map(|value| value.to_lowercase())
-                .filter(|value| value == "image" || value == "video");
+            let folder = match query.get("folder") {
+                Some(raw) => match raw.parse::<u64>() {
+                    Ok(id) => Some(id),
+                    Err(_) => {
+                        respond_json(
+                            request,
+                            400,
+                            &serde_json::json!({"error": "invalid folder parameter"}),
+                        );
+                        return;
+                    }
+                },
+                None => None,
+            };
+            let kind = match query.get("kind").map(|v| v.to_ascii_lowercase()) {
+                Some(ref k) if k == "image" || k == "video" => Some(k.clone()),
+                Some(_) => {
+                    respond_json(
+                        request,
+                        400,
+                        &serde_json::json!({"error": "invalid kind parameter (expected image|video)"}),
+                    );
+                    return;
+                }
+                None => None,
+            };
             let text = query.get("q").cloned().unwrap_or_default();
             let limit = query
                 .get("limit")
@@ -468,8 +519,8 @@ fn handle_request(
             }
             let body = match read_limited_body(&mut request, MAX_BODY_BYTES) {
                 Ok(bytes) => bytes,
-                Err(msg) => {
-                    respond_json(request, 413, &serde_json::json!({"error": msg}));
+                Err((status, msg)) => {
+                    respond_json(request, status, &serde_json::json!({"error": msg}));
                     return;
                 }
             };
@@ -487,8 +538,9 @@ fn handle_request(
             let incoming = parsed.into_vec();
             let mut valid = Vec::with_capacity(incoming.len());
             let mut rejected = 0usize;
-            for item in incoming {
-                if registry.contains_path(&item.path) {
+            for mut item in incoming {
+                if let Some(canonical_path) = registry.resolve_path(&item.path) {
+                    item.path = canonical_path;
                     valid.push(item);
                 } else {
                     rejected += 1;
@@ -517,13 +569,24 @@ fn handle_request(
                 );
                 return;
             }
-            let removed = if let Some(file_path) = query.get("path") {
-                usize::from(annotations.remove_by_path(Path::new(file_path)))
-            } else if let Some(source) = query.get("source") {
-                annotations.clear_source(source)
-            } else {
-                annotations.clear_all()
-            };
+            let removed =
+                if let Some(file_path) = query.get("path").filter(|s| !s.trim().is_empty()) {
+                    let target = registry
+                        .resolve_path(file_path)
+                        .unwrap_or_else(|| file_path.clone());
+                    usize::from(annotations.remove_by_path(Path::new(&target)))
+                } else if let Some(source) = query.get("source").filter(|s| !s.trim().is_empty()) {
+                    annotations.clear_source(source)
+                } else if query.get("all").is_some_and(|v| v == "true" || v == "1") {
+                    annotations.clear_all()
+                } else {
+                    respond_json(
+                        request,
+                        400,
+                        &serde_json::json!({"error": "请指定 path、source 或 all=true 参数"}),
+                    );
+                    return;
+                };
             annotations.save();
             respond_json(
                 request,
@@ -545,16 +608,16 @@ fn handle_request(
     }
 }
 
-fn read_limited_body(request: &mut Request, limit: usize) -> Result<Vec<u8>, String> {
+fn read_limited_body(request: &mut Request, limit: usize) -> Result<Vec<u8>, (u16, String)> {
     let mut buf = Vec::new();
     let mut reader = request.as_reader().take((limit + 1) as u64);
     reader
         .read_to_end(&mut buf)
-        .map_err(|e| format!("读取请求体失败：{e}"))?;
+        .map_err(|e| (400, format!("读取请求体失败：{e}")))?;
     if buf.len() > limit {
-        return Err(format!(
-            "请求体超出上限（最大 {} MB）",
-            limit / (1024 * 1024)
+        return Err((
+            413,
+            format!("请求体超出上限（最大 {} MB）", limit / (1024 * 1024)),
         ));
     }
     Ok(buf)

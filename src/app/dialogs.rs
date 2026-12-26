@@ -1,21 +1,15 @@
-use std::collections::HashSet;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align, Align2, Button, Color32, Frame, Id, Label, Layout, Margin, Order, Rect, RichText,
-    ScrollArea, Sense, Stroke, TextEdit, Vec2,
+    self, Align2, Button, Frame, Id, Label, Margin, Order, ProgressBar, RichText, Stroke, Vec2,
 };
 
-use crate::frame_watermark::{
-    self, BrandLogoRule, DualWatermarkFormat, FrameOutputResolution, FrameStyle, ResolvedLogo,
-};
 use crate::i18n;
 use crate::model::format_bytes;
 use crate::platform;
 use crate::widgets;
 
-use super::helpers::{HoverTipExt, folder_title, quarantine_files};
+use super::helpers::{HoverTipExt, folder_title};
 use super::{ExifStudioApp, TabAction, ToastKind};
 
 impl ExifStudioApp {
@@ -85,9 +79,11 @@ impl ExifStudioApp {
         let action_label = match pending.action {
             TabAction::Select(_) => i18n::tr("切换文件", "switching files"),
             TabAction::Rescan => i18n::tr("重新扫描", "rescanning"),
+            TabAction::ToggleRecursive => i18n::tr("切换子目录扫描", "toggling subfolders"),
             TabAction::Close => i18n::tr("关闭标签页", "closing this tab"),
+            TabAction::CloseApp => i18n::tr("退出应用", "closing the application"),
         };
-        let mut cancel = false;
+        let mut cancel = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let mut discard = false;
         egui::Window::new(i18n::tr("未保存的修改", "Unsaved Changes"))
             .id(Id::unique("unsaved-dialog"))
@@ -153,7 +149,7 @@ impl ExifStudioApp {
         };
         let p = widgets::palette_ctx(ctx);
         let mut open = true;
-        let mut cancel = false;
+        let mut cancel = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let mut confirm = false;
         egui::Window::new(i18n::tr("用外部播放器打开", "Open in External Player"))
             .id(Id::unique("external-open-dialog"))
@@ -216,15 +212,17 @@ impl ExifStudioApp {
         }
     }
 
-    /// 批量删除二次确认弹窗：默认推荐移入系统回收站（可恢复），显式勾选后可永久删除。
+    /// 批量删除二次确认弹窗：检测 SMB/可移动盘回收站支持，不支持时禁用回收站并提供安全隔离区入口。
     pub(super) fn show_delete_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut req) = self.pending_delete.clone() else {
             return;
         };
         let p = widgets::palette_ctx(ctx);
+        let trash_unsupported = req.paths.iter().any(|path| !platform::supports_trash(path));
         let mut open = true;
-        let mut cancel = false;
+        let mut cancel = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let mut do_trash = false;
+        let mut do_quarantine = false;
         let mut do_permanent = false;
 
         egui::Window::new(&req.title)
@@ -234,7 +232,7 @@ impl ExifStudioApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(480.0)
+            .default_width(500.0)
             .show(ctx, |ui| {
                 ui.add_space(4.0);
                 ui.label(
@@ -255,6 +253,27 @@ impl ExifStudioApp {
                     .strong()
                     .color(p.text),
                 );
+                if trash_unsupported {
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(widgets::color_soft(p.amber, if p.dark { 28 } else { 20 }))
+                        .stroke(Stroke::new(1.0, p.amber))
+                        .corner_radius(8)
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(i18n::tr(
+                                        "检测到网络共享 (SMB/UNC) 或无回收站的驱动器，已禁用「移至系统回收站」以防误删。推荐使用下方「安全移入隔离区」。",
+                                        "SMB/network or removable drive without Recycle Bin detected. Move to Trash is disabled to prevent accidental permanent loss — use Quarantine instead.",
+                                    ))
+                                    .size(11.0)
+                                    .color(p.amber),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
                 ui.add_space(6.0);
                 Frame::new()
                     .fill(p.surface_soft)
@@ -296,9 +315,30 @@ impl ExifStudioApp {
                     .color(p.red),
                 );
                 ui.add_space(12.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(7.0, 6.0);
+                    if trash_unsupported
+                        && ui
+                            .add(
+                                Button::new(
+                                    RichText::new(i18n::tr(
+                                        "安全移入隔离区（推荐）",
+                                        "Move to Quarantine (Safe)",
+                                    ))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(p.on_accent),
+                                )
+                                .fill(p.amber)
+                                .stroke(Stroke::NONE),
+                            )
+                            .clicked()
+                    {
+                        do_quarantine = true;
+                    }
                     if ui
-                        .add(
+                        .add_enabled(
+                            !trash_unsupported,
                             Button::new(
                                 RichText::new(i18n::tr(
                                     "移至系统回收站（推荐）",
@@ -306,9 +346,17 @@ impl ExifStudioApp {
                                 ))
                                 .size(12.5)
                                 .strong()
-                                .color(p.on_accent),
+                                .color(if trash_unsupported {
+                                    p.muted
+                                } else {
+                                    p.on_accent
+                                }),
                             )
-                            .fill(p.ice)
+                            .fill(if trash_unsupported {
+                                p.surface_soft
+                            } else {
+                                p.ice
+                            })
                             .stroke(Stroke::NONE),
                         )
                         .clicked()
@@ -347,68 +395,12 @@ impl ExifStudioApp {
                 });
             });
 
-        if do_trash || do_permanent {
+        if do_quarantine {
             self.pending_delete = None;
-            let mut deleted = Vec::new();
-            let mut failed: Vec<(PathBuf, String)> = Vec::new();
-            for path in &req.paths {
-                let res = if do_permanent {
-                    std::fs::remove_file(path).map_err(|e| format!("永久删除失败：{e}"))
-                } else {
-                    platform::move_to_trash(path)
-                };
-                match res {
-                    Ok(()) => deleted.push(path.clone()),
-                    Err(err) => failed.push((path.clone(), err)),
-                }
-            }
-            if !deleted.is_empty() {
-                if let Some(tab_idx) = self.tabs.iter().position(|t| t.id == req.tab_id) {
-                    for path in &deleted {
-                        if let Some(entry) = self.tabs[tab_idx].entry_by_path(path).cloned() {
-                            self.invalidate_entry_visuals(&entry);
-                        }
-                        self.meta_cache.forget(path);
-                    }
-                    let removed: HashSet<PathBuf> = deleted.iter().cloned().collect();
-                    self.tabs[tab_idx].remove_paths(&removed);
-                    self.api_dirty = true;
-                }
-            }
-            let verb = if do_permanent {
-                i18n::tr("彻底删除", "Permanently deleted")
-            } else {
-                i18n::tr("移入回收站", "Moved to Trash")
-            };
-            if failed.is_empty() {
-                self.set_toast(
-                    ToastKind::Success,
-                    if i18n::is_en() {
-                        format!("{verb} {} files", deleted.len())
-                    } else {
-                        format!("已{verb} {} 个文件", deleted.len())
-                    },
-                );
-            } else {
-                self.set_toast(
-                    ToastKind::Error,
-                    if i18n::is_en() {
-                        format!(
-                            "{verb} {}, {} failed ({})",
-                            deleted.len(),
-                            failed.len(),
-                            failed[0].1
-                        )
-                    } else {
-                        format!(
-                            "{verb} {} 个，{} 个失败（{}）",
-                            deleted.len(),
-                            failed.len(),
-                            failed[0].1
-                        )
-                    },
-                );
-            }
+            self.start_quarantine_task(req.tab_id, req.paths);
+        } else if do_trash || do_permanent {
+            self.pending_delete = None;
+            self.start_delete_task(req.tab_id, req.paths, do_permanent);
         } else if cancel || !open {
             self.pending_delete = None;
         } else {
@@ -423,7 +415,7 @@ impl ExifStudioApp {
         let p = widgets::palette_ctx(ctx);
         let folder_name = self.settings.quarantine_folder.clone();
         let mut open = true;
-        let mut cancel = false;
+        let mut cancel = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let mut confirm = false;
 
         egui::Window::new(&req.title)
@@ -521,888 +513,165 @@ impl ExifStudioApp {
 
         if confirm {
             self.pending_quarantine = None;
-            if let Some(tab_idx) = self.tabs.iter().position(|t| t.id == req.tab_id) {
-                let root = self.tabs[tab_idx].folder.clone();
-                let (dest, moved, failed) = quarantine_files(&root, &folder_name, &req.paths);
-                if !moved.is_empty() {
-                    let removed: HashSet<PathBuf> = moved.iter().cloned().collect();
-                    self.tabs[tab_idx].remove_paths(&removed);
-                    self.api_dirty = true;
-                }
-                if failed.is_empty() {
-                    self.set_toast(
-                        ToastKind::Success,
-                        if i18n::is_en() {
-                            format!("Moved {} photos to {}", moved.len(), dest.display())
-                        } else {
-                            format!("已安全移出 {} 张照片到 {}", moved.len(), dest.display())
-                        },
-                    );
-                } else {
-                    self.set_toast(
-                        ToastKind::Error,
-                        if i18n::is_en() {
-                            format!(
-                                "Moved {}, {} failed ({})",
-                                moved.len(),
-                                failed.len(),
-                                failed[0].1
-                            )
-                        } else {
-                            format!(
-                                "移出 {} 张，{} 张失败（{}）",
-                                moved.len(),
-                                failed.len(),
-                                failed[0].1
-                            )
-                        },
-                    );
-                }
-            }
+            self.start_quarantine_task(req.tab_id, req.paths);
         } else if cancel || !open {
             self.pending_quarantine = None;
         }
     }
 
-    pub(super) fn show_watermark_dialog(&mut self, ctx: &egui::Context) {
-        let robust = self.settings.watermark_robust;
-        let Some(dialog) = self.watermark_dialog.as_mut() else {
+    pub(super) fn show_batch_exif_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(req) = self.pending_batch_exif.clone() else {
             return;
         };
         let p = widgets::palette_ctx(ctx);
+        let backup_on = self.settings.backup;
         let mut open = true;
-        let mut embed_clicked = false;
-        let mut extract_clicked = false;
-        let busy = dialog.busy;
-        egui::Window::new(i18n::tr("隐写水印", "Invisible Watermark"))
-            .id(Id::unique("watermark-dialog"))
+        let mut cancel = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let mut confirm = false;
+
+        egui::Window::new(&req.summary_title)
+            .id(Id::unique("batch-exif-confirm-dialog"))
             .order(Order::Foreground)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(540.0)
+            .default_width(470.0)
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(i18n::tr("文件", "File"))
-                        .size(10.5)
-                        .color(p.coffee),
-                );
+                ui.add_space(4.0);
                 ui.add(
-                    Label::new(
-                        RichText::new(dialog.path.display().to_string())
-                            .size(11.5)
-                            .color(p.text),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(dialog.path.display().to_string());
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(i18n::tr("输出子文件夹", "Output Subfolder"))
-                        .size(11.0)
-                        .color(p.muted),
-                );
-                ui.add(
-                    TextEdit::singleline(&mut dialog.folder)
-                        .hint_text("watermarked")
-                        .desired_width(220.0),
+                    Label::new(RichText::new(&req.summary_detail).size(12.5).color(p.text)).wrap(),
                 );
                 ui.add_space(8.0);
-                ui.label(
-                    RichText::new(i18n::tr("水印内容", "Watermark Text"))
-                        .size(11.0)
-                        .color(p.muted),
-                );
-                ui.add(
-                    TextEdit::singleline(&mut dialog.text)
-                        .hint_text(i18n::tr(
-                            "例如：© 2026 摄影作者 · 禁止转载",
-                            "e.g. © 2026 Photographer · All Rights Reserved",
-                        ))
-                        .char_limit(4096)
-                        .desired_width(f32::INFINITY),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(i18n::tr("口令（可选）", "Passphrase (optional)"))
-                        .size(11.0)
-                        .color(p.muted),
-                );
-                ui.add(
-                    TextEdit::singleline(&mut dialog.passphrase)
-                        .password(true)
-                        .hint_text(i18n::tr(
-                            "识别时必须输入相同口令",
-                            "Same passphrase required for extraction",
-                        ))
-                        .desired_width(f32::INFINITY),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(if robust {
-                        i18n::tr(
-                            "写入生成 8-bit PNG 副本（不改原图）：已启用 v2 抗裁剪分块隐写 + 多尺度抗调色/抗镜像/抗二创视觉指纹。",
-                            "Writes an 8-bit PNG copy (original untouched): v2 tiled crop-resilient LSB + multi-scale color/mirror/remix visual index enabled.",
-                        )
-                    } else {
-                        i18n::tr(
-                            "写入生成 8-bit PNG 副本（不改原图）：标准隐写模式（可在「设置 → 工作流与水印」开启 v2 抗裁剪与抗二创增强）。",
-                            "Writes an 8-bit PNG copy (original untouched): standard mode (enable v2 crop & remix resilience in Settings → Workflow).",
-                        )
-                    })
-                    .size(10.5)
-                    .color(p.coffee),
-                );
-                ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !busy && !dialog.text.trim().is_empty(),
-                            Button::new(
-                                RichText::new(i18n::tr("写入水印副本", "Embed Watermark"))
-                                    .size(12.5)
-                                    .color(p.on_accent),
-                            )
-                            .fill(p.ice)
-                            .stroke(Stroke::NONE),
-                        )
-                        .clicked()
+                    widgets::pill(
+                        ui,
+                        &if i18n::is_en() {
+                            format!("{} target file(s)", req.paths.len())
+                        } else {
+                            format!("共 {} 张目标照片", req.paths.len())
+                        },
+                        p.ice,
+                    );
+                    widgets::pill(
+                        ui,
+                        if backup_on {
+                            i18n::tr("备份：开启 (.bak)", "Backup: ON (.bak)")
+                        } else {
+                            i18n::tr("备份：关闭（直接覆写）", "Backup: OFF (overwrite)")
+                        },
+                        if backup_on { p.green } else { p.amber },
+                    );
+                });
+                ui.add_space(8.0);
+                Frame::new()
+                    .fill(p.surface_soft)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(8)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for path in req.paths.iter().take(6) {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| path.display().to_string());
+                            ui.add(
+                                Label::new(RichText::new(name).size(11.0).color(p.muted))
+                                    .truncate(),
+                            );
+                        }
+                        if req.paths.len() > 6 {
+                            ui.label(
+                                RichText::new(if i18n::is_en() {
+                                    format!("… and {} more", req.paths.len() - 6)
+                                } else {
+                                    format!("… 以及另外 {} 张", req.paths.len() - 6)
+                                })
+                                .size(10.5)
+                                .color(p.coffee),
+                            );
+                        }
+                    });
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if widgets::btn_primary(ui, i18n::tr("确认执行", "Confirm & Run")).clicked()
                     {
-                        embed_clicked = true;
+                        confirm = true;
                     }
-                    if ui
-                        .add_enabled(
-                            !busy,
-                            Button::new(
-                                RichText::new(i18n::tr("识别水印", "Detect Watermark")).size(12.5),
-                            )
-                            .fill(p.surface_soft),
-                        )
-                        .clicked()
-                    {
-                        extract_clicked = true;
-                    }
-                    if busy {
-                        widgets::spinner(ui, 15.0);
-                        ui.label(
-                            RichText::new(i18n::tr("处理中…", "Working…"))
-                                .size(11.0)
-                                .color(p.muted),
-                        );
+                    if widgets::btn_secondary(ui, i18n::tr("取消", "Cancel")).clicked() {
+                        cancel = true;
                     }
                 });
-                if let Some((success, message)) = &dialog.message {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(message)
-                            .size(11.0)
-                            .color(if *success { p.green } else { p.red }),
-                    );
-                }
-                if let Some(output) = &dialog.output_path {
-                    ui.add_space(5.0);
-                    let response = ui
-                        .add(
-                            Label::new(
-                                RichText::new(output.display().to_string())
-                                    .size(10.5)
-                                    .color(p.ice)
-                                    .underline(),
-                            )
-                            .sense(Sense::click())
-                            .wrap(),
-                        )
-                        .on_hover_text(i18n::tr("点击打开输出文件夹", "Click to open output folder"));
-                    if response.clicked()
-                        && let Some(parent) = output.parent()
-                    {
-                        platform::open_directory(parent);
-                    }
-                }
-                if let Some(text) = &dialog.extracted {
-                    ui.add_space(6.0);
-                    let mut text = text.clone();
-                    ui.add(
-                        TextEdit::multiline(&mut text)
-                            .interactive(false)
-                            .desired_rows(3)
-                            .desired_width(f32::INFINITY),
-                    );
-                }
             });
-        if !open {
-            self.watermark_dialog = None;
-            return;
-        }
-        if embed_clicked {
-            self.start_watermark_embed();
-        }
-        if extract_clicked {
-            self.start_watermark_extract();
+
+        if confirm {
+            self.pending_batch_exif = None;
+            self.start_batch_exif_task(req.tab_id, req.paths, req.draft);
+        } else if cancel || !open {
+            self.pending_batch_exif = None;
         }
     }
 
-    pub(super) fn show_frame_dialog(&mut self, ctx: &egui::Context) {
-        if self.frame_dialog.is_none() {
-            return;
-        }
-        let p = widgets::palette_ctx(ctx);
-        let logo_settings_snapshot = self.settings.frame_logo.clone();
-        let brand_rule_count = logo_settings_snapshot.brand_rules.len();
-        let mut open = true;
-        let mut export_single = false;
-        let mut export_batch = false;
-        let mut open_logo_settings = false;
-        let mut quick_upload_brand: Option<String> = None;
-        let mut quick_upload_private = false;
-
-        let Some(dialog) = self.frame_dialog.as_mut() else {
+    pub(super) fn show_background_task_modal(&mut self, ctx: &egui::Context) {
+        let Some(task) = self.bg_task.as_ref() else {
             return;
         };
-        let detected_brand =
-            frame_watermark::detected_brand_keyword(&dialog.meta.make, &dialog.meta.model);
-        let mut effective_logo = logo_settings_snapshot;
-        effective_logo.only_private_logo = dialog.only_private_logo;
-        let resolved_logo =
-            frame_watermark::resolve_logo(&effective_logo, &dialog.meta.make, &dialog.meta.model);
-        let target_count = dialog.targets.len();
-        let busy = dialog.export_busy;
+        let p = widgets::palette_ctx(ctx);
+        let done = task.done.load(std::sync::atomic::Ordering::Relaxed);
+        let total = task.total.max(1);
+        let fraction = (done as f32 / total as f32).clamp(0.0, 1.0);
+        let cancelling = task.cancel.load(std::sync::atomic::Ordering::Relaxed);
+        let elapsed = task.started.elapsed().as_secs_f32();
+        let mut request_cancel = false;
 
-        const WIN_W: f32 = 860.0;
-        const WIN_H: f32 = 548.0;
-        const CONTENT_W: f32 = 844.0;
-        const LEFT_W: f32 = 412.0;
-        const GAP_W: f32 = 14.0;
-        const RIGHT_W: f32 = CONTENT_W - LEFT_W - GAP_W; // 418.0
-        const RIGHT_INNER_W: f32 = RIGHT_W - 18.0; // 为滚动条留出恒定余量，彻底杜绝横向宽度震荡
-
-        egui::Window::new(i18n::tr("EXIF 画框水印（自定义商标）", "EXIF Frame Watermark"))
-            .id(Id::unique("frame-watermark-dialog"))
+        egui::Window::new(&task.title)
+            .id(Id::unique("background-task-progress-modal"))
             .order(Order::Foreground)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .fixed_size(Vec2::new(WIN_W, WIN_H))
+            .fixed_size(Vec2::new(400.0, 132.0))
             .show(ctx, |ui| {
-                ui.set_min_width(CONTENT_W);
-                ui.set_max_width(CONTENT_W);
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-
-                    // 左栏：硬锁 412px 宽，实时预览
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(LEFT_W, 506.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.set_min_width(LEFT_W);
-                            ui.set_max_width(LEFT_W);
-                            ui.horizontal(|ui| {
-                                ui.set_width(LEFT_W);
-                                ui.label(
-                                    RichText::new(i18n::tr("实时预览", "Live Preview"))
-                                        .size(13.0)
-                                        .strong()
-                                        .color(p.text),
-                                );
-                                if dialog.preview_busy {
-                                    widgets::spinner(ui, 14.0);
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let name = dialog
-                                        .primary_path
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_default();
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(name).size(10.5).color(p.coffee),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
-                            });
-                            ui.add_space(6.0);
-                            Frame::new()
-                                .fill(p.media_well)
-                                .stroke(Stroke::new(1.0, p.border))
-                                .corner_radius(10)
-                                .inner_margin(Margin::same(8))
-                                .show(ui, |ui| {
-                                    let box_size = Vec2::new(LEFT_W - 18.0, 464.0);
-                                    let (rect, _) =
-                                        ui.allocate_exact_size(box_size, Sense::hover());
-                                    if let Some(tex) = &dialog.preview_texture {
-                                        let ts = tex.size_vec2();
-                                        let scale = (rect.width() / ts.x.max(1.0))
-                                            .min(rect.height() / ts.y.max(1.0));
-                                        let fitted =
-                                            Rect::from_center_size(rect.center(), ts * scale);
-                                        ui.painter().image(
-                                            tex.id(),
-                                            fitted,
-                                            Rect::from_min_max(
-                                                egui::Pos2::ZERO,
-                                                egui::Pos2::new(1.0, 1.0),
-                                            ),
-                                            Color32::WHITE,
-                                        );
-                                    } else {
-                                        ui.painter().text(
-                                            rect.center(),
-                                            Align2::CENTER_CENTER,
-                                            i18n::tr(
-                                                "正在渲染画框预览…",
-                                                "Rendering frame preview…",
-                                            ),
-                                            egui::FontId::proportional(12.5),
-                                            p.muted,
-                                        );
-                                    }
-                                });
-                        },
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    widgets::spinner(ui, 14.0);
+                    ui.label(
+                        RichText::new(if cancelling {
+                            i18n::tr("正在取消，等待当前文件完成…", "Cancelling…").to_string()
+                        } else if i18n::is_en() {
+                            format!("Processing {done} / {total} ({elapsed:.1}s)")
+                        } else {
+                            format!("正在处理 {done} / {total}（{elapsed:.1}s）")
+                        })
+                        .size(12.5)
+                        .color(p.text),
                     );
-
-                    ui.add_space(GAP_W);
-
-                    // 右栏：硬锁 418px 宽，画框风格、商标模式与明暗双水印选项
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(RIGHT_W, 506.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.set_min_width(RIGHT_W);
-                            ui.set_max_width(RIGHT_W);
-                            ScrollArea::vertical()
-                                .id_salt("frame-dialog-controls")
-                                .max_width(RIGHT_W)
-                                .max_height(462.0)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.set_min_width(RIGHT_INNER_W);
-                                    ui.set_max_width(RIGHT_INNER_W);
-
-                                    ui.label(
-                                        RichText::new(i18n::tr(
-                                            "画框风格预设",
-                                            "Frame Style Preset",
-                                        ))
-                                        .size(12.0)
-                                        .strong()
-                                        .color(p.text),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                        for style in FrameStyle::ALL {
-                                            if widgets::segment_chip(
-                                                ui,
-                                                style.label(),
-                                                dialog.style == style,
-                                            )
-                                            .clicked()
-                                            {
-                                                dialog.style = style;
-                                                dialog.preview_dirty = true;
-                                            }
-                                        }
-                                    });
-
-                                    ui.add_space(10.0);
-                                    ui.label(
-                                        RichText::new(i18n::tr("商标与徽标", "Logo & Emblem"))
-                                            .size(12.0)
-                                            .strong()
-                                            .color(p.text),
-                                    );
-                                    ui.add_space(4.0);
-                                    let priv_color = if dialog.only_private_logo {
-                                        p.amber
-                                    } else {
-                                        p.text
-                                    };
-                                    if ui
-                                        .checkbox(
-                                            &mut dialog.only_private_logo,
-                                            RichText::new(i18n::tr(
-                                                "仅使用私有 Logo（无视相机型号统一覆盖）",
-                                                "Private Logo Only (override all camera brands)",
-                                            ))
-                                            .size(11.5)
-                                            .color(priv_color),
-                                        )
-                                        .changed()
-                                    {
-                                        dialog.preview_dirty = true;
-                                    }
-                                    ui.add_space(4.0);
-                                    let (status_text, status_color) = if dialog.only_private_logo {
-                                        match &resolved_logo {
-                                            ResolvedLogo::CustomImage(path) => {
-                                                let fname = path
-                                                    .file_name()
-                                                    .map(|n| n.to_string_lossy().into_owned())
-                                                    .unwrap_or_default();
-                                                (
-                                                    if i18n::is_en() {
-                                                        format!("Active: private logo ({fname})")
-                                                    } else {
-                                                        format!("当前生效：私有 Logo（{fname}）")
-                                                    },
-                                                    p.amber,
-                                                )
-                                            }
-                                            _ => (
-                                                i18n::tr(
-                                                    "尚未上传私有 Logo（当前隐藏徽章）",
-                                                    "No private logo uploaded yet (emblem hidden)",
-                                                )
-                                                .to_string(),
-                                                p.coffee,
-                                            ),
-                                        }
-                                    } else {
-                                        let brand_prefix = match &detected_brand {
-                                            Some(b) => {
-                                                if i18n::is_en() {
-                                                    format!("Detected: {b}")
-                                                } else {
-                                                    format!("识别品牌：{b}")
-                                                }
-                                            }
-                                            None => i18n::tr(
-                                                "未检出机身品牌",
-                                                "No camera brand detected",
-                                            )
-                                            .to_string(),
-                                        };
-                                        match &resolved_logo {
-                                            ResolvedLogo::CustomImage(path) => {
-                                                let fname = path
-                                                    .file_name()
-                                                    .map(|n| n.to_string_lossy().into_owned())
-                                                    .unwrap_or_default();
-                                                (
-                                                    if i18n::is_en() {
-                                                        format!("{brand_prefix} → custom {fname}")
-                                                    } else {
-                                                        format!("{brand_prefix} → 自定义商标 {fname}")
-                                                    },
-                                                    p.green,
-                                                )
-                                            }
-                                            ResolvedLogo::Parody(badge) => (
-                                                if i18n::is_en() {
-                                                    format!("{brand_prefix} → {}", badge.label())
-                                                } else {
-                                                    format!("{brand_prefix} → 内置「{}」", badge.label())
-                                                },
-                                                if detected_brand.is_some() {
-                                                    p.ice
-                                                } else {
-                                                    p.coffee
-                                                },
-                                            ),
-                                            ResolvedLogo::None => (
-                                                if i18n::is_en() {
-                                                    format!("{brand_prefix} → text only")
-                                                } else {
-                                                    format!("{brand_prefix} → 纯文字（无徽章）")
-                                                },
-                                                p.coffee,
-                                            ),
-                                        }
-                                    };
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(status_text)
-                                                .size(11.0)
-                                                .color(status_color),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        ui.set_width(RIGHT_INNER_W);
-                                        if dialog.only_private_logo {
-                                            if widgets::btn_secondary(
-                                                ui,
-                                                i18n::tr("上传私有 Logo…", "Upload Private Logo…"),
-                                            )
-                                            .clicked()
-                                            {
-                                                quick_upload_private = true;
-                                            }
-                                        } else if let Some(brand) = &detected_brand {
-                                            let btn_text = if i18n::is_en() {
-                                                format!("Set Logo for {brand}…")
-                                            } else {
-                                                format!("为 {brand} 上传商标…")
-                                            };
-                                            if widgets::btn_secondary(ui, &btn_text).clicked() {
-                                                quick_upload_brand = Some(brand.clone());
-                                            }
-                                        }
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                let manage_label = if brand_rule_count > 0 {
-                                                    if i18n::is_en() {
-                                                        format!("Manage Logos ({brand_rule_count})…")
-                                                    } else {
-                                                        format!("管理商标 ({brand_rule_count})…")
-                                                    }
-                                                } else {
-                                                    i18n::tr("管理商标…", "Manage Logos…")
-                                                        .to_string()
-                                                };
-                                                if widgets::btn_ghost(ui, &manage_label).clicked() {
-                                                    open_logo_settings = true;
-                                                }
-                                            },
-                                        );
-                                    });
-
-                                    ui.add_space(10.0);
-                                    ui.label(
-                                        RichText::new(i18n::tr("参数与文案", "Metadata & Tagline"))
-                                            .size(12.0)
-                                            .strong()
-                                            .color(p.text),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .checkbox(
-                                                &mut dialog.show_lens,
-                                                RichText::new(i18n::tr(
-                                                    "显示镜头信息",
-                                                    "Show Lens",
-                                                ))
-                                                .size(11.5),
-                                            )
-                                            .changed()
-                                        {
-                                            dialog.preview_dirty = true;
-                                        }
-                                        ui.add_space(10.0);
-                                        if ui
-                                            .checkbox(
-                                                &mut dialog.show_date,
-                                                RichText::new(i18n::tr(
-                                                    "显示拍摄时间",
-                                                    "Show Date",
-                                                ))
-                                                .size(11.5),
-                                            )
-                                            .changed()
-                                        {
-                                            dialog.preview_dirty = true;
-                                        }
-                                    });
-                                    ui.add_space(5.0);
-                                    if ui
-                                        .add(
-                                            TextEdit::singleline(&mut dialog.custom_tagline)
-                                                .hint_text(i18n::tr(
-                                                    "自定义副标题/签名（留空则自动读取 EXIF 镜头）",
-                                                    "Custom tagline / credit (blank uses EXIF lens)",
-                                                ))
-                                                .desired_width(RIGHT_INNER_W - 10.0),
-                                        )
-                                        .changed()
-                                    {
-                                        dialog.preview_dirty = true;
-                                    }
-
-                                    ui.add_space(10.0);
-                                    ui.label(
-                                        RichText::new(i18n::tr("导出分辨率", "Output Resolution"))
-                                            .size(12.0)
-                                            .strong()
-                                            .color(p.text),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
-                                        for res in FrameOutputResolution::ALL {
-                                            if widgets::segment_chip(
-                                                ui,
-                                                res.label(),
-                                                dialog.output_resolution == res,
-                                            )
-                                            .clicked()
-                                            {
-                                                dialog.output_resolution = res;
-                                            }
-                                        }
-                                    });
-
-                                    ui.add_space(10.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(i18n::tr(
-                                                "输出子文件夹",
-                                                "Output Folder",
-                                            ))
-                                            .size(11.5)
-                                            .color(p.muted),
-                                        );
-                                        ui.add(
-                                            TextEdit::singleline(&mut dialog.folder)
-                                                .hint_text("framed")
-                                                .desired_width(170.0),
-                                        );
-                                    });
-
-                                    ui.add_space(10.0);
-                                    Frame::new()
-                                        .fill(p.surface_soft)
-                                        .stroke(Stroke::new(1.0, p.border))
-                                        .corner_radius(8)
-                                        .inner_margin(Margin::same(8))
-                                        .show(ui, |ui| {
-                                            let box_w = RIGHT_INNER_W - 18.0;
-                                            ui.set_min_width(box_w);
-                                            ui.set_max_width(box_w);
-                                            ui.checkbox(
-                                                &mut dialog.embed_invisible,
-                                                RichText::new(i18n::tr(
-                                                    "明暗双水印：同步嵌入 v2 抗裁剪/抗二创暗水印",
-                                                    "Dual Watermark: embed v2 crop-resilient watermark",
-                                                ))
-                                                .size(11.0)
-                                                .color(p.text),
-                                            );
-                                            if dialog.embed_invisible {
-                                                ui.add_space(5.0);
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.spacing_mut().item_spacing =
-                                                        Vec2::new(6.0, 5.0);
-                                                    for fmt in DualWatermarkFormat::ALL {
-                                                        if widgets::segment_chip(
-                                                            ui,
-                                                            fmt.label(),
-                                                            dialog.dual_format == fmt,
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            dialog.dual_format = fmt;
-                                                        }
-                                                    }
-                                                });
-                                                ui.add_space(4.0);
-                                                let fmt_tip = match dialog.dual_format {
-                                                    DualWatermarkFormat::LightJpeg => i18n::tr(
-                                                        "体积与原图相当，写入多尺度视觉指纹抗裁剪/转发溯源（推荐发微信/QQ）",
-                                                        "Compact JPEG with multi-scale visual fingerprint (best for sharing)",
-                                                    ),
-                                                    DualWatermarkFormat::LosslessPng => i18n::tr(
-                                                        "额外写入像素 LSB 支持离线提取；原图无损 PNG 体积较大，分享建议切 2560px",
-                                                        "Adds offline pixel LSB; full-res PNG is large — use 2560px for sharing",
-                                                    ),
-                                                };
-                                                ui.add(
-                                                    Label::new(
-                                                        RichText::new(fmt_tip)
-                                                            .size(10.0)
-                                                            .color(p.coffee),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                                ui.add_space(5.0);
-                                                ui.add(
-                                                    TextEdit::singleline(
-                                                        &mut dialog.invisible_text,
-                                                    )
-                                                    .hint_text(i18n::tr(
-                                                        "暗水印版权文本（如 © 2026 作者）",
-                                                        "Invisible copyright text",
-                                                    ))
-                                                    .desired_width(box_w - 8.0),
-                                                );
-                                                ui.add_space(4.0);
-                                                ui.add(
-                                                    TextEdit::singleline(
-                                                        &mut dialog.invisible_passphrase,
-                                                    )
-                                                    .password(true)
-                                                    .hint_text(i18n::tr(
-                                                        "暗水印口令（可选）",
-                                                        "Passphrase (optional)",
-                                                    ))
-                                                    .desired_width(box_w - 8.0),
-                                                );
-                                            }
-                                        });
-
-                                    if let Some((ok, msg)) = &dialog.message {
-                                        ui.add_space(6.0);
-                                        ui.label(
-                                            RichText::new(msg)
-                                                .size(11.0)
-                                                .color(if *ok { p.green } else { p.red }),
-                                        );
-                                    }
-                                    if let Some(out) = &dialog.last_output {
-                                        ui.add_space(3.0);
-                                        let resp = ui
-                                            .add(
-                                                Label::new(
-                                                    RichText::new(out.display().to_string())
-                                                        .size(10.5)
-                                                        .color(p.ice)
-                                                        .underline(),
-                                                )
-                                                .sense(Sense::click())
-                                                .wrap(),
-                                            )
-                                            .on_hover_text(i18n::tr(
-                                                "点击打开输出文件夹",
-                                                "Click to open output folder",
-                                            ));
-                                        if resp.clicked()
-                                            && let Some(parent) = out.parent()
-                                        {
-                                            platform::open_directory(parent);
-                                        }
-                                    }
-                                });
-
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let can_embed = !dialog.embed_invisible
-                                    || !dialog.invisible_text.trim().is_empty();
-                                if ui
-                                    .add_enabled(
-                                        !busy && can_embed,
-                                        Button::new(
-                                            RichText::new(i18n::tr(
-                                                "导出当前画框",
-                                                "Export Current",
-                                            ))
-                                            .size(12.5)
-                                            .color(p.on_accent),
-                                        )
-                                        .fill(p.ice)
-                                        .stroke(Stroke::NONE),
-                                    )
-                                    .clicked()
-                                {
-                                    export_single = true;
-                                }
-                                if target_count > 1
-                                    && ui
-                                        .add_enabled(
-                                            !busy && can_embed,
-                                            Button::new(
-                                                RichText::new(if i18n::is_en() {
-                                                    format!("Batch Export ({target_count})")
-                                                } else {
-                                                    format!("批量生成所选 ({target_count} 张)")
-                                                })
-                                                .size(12.5)
-                                                .color(p.on_accent),
-                                            )
-                                            .fill(p.amber)
-                                            .stroke(Stroke::NONE),
-                                        )
-                                        .clicked()
-                                {
-                                    export_batch = true;
-                                }
-                                if busy {
-                                    widgets::spinner(ui, 16.0);
-                                }
-                            });
-                        },
-                    );
+                });
+                ui.add_space(10.0);
+                ui.add(
+                    ProgressBar::new(fraction)
+                        .desired_height(6.0)
+                        .fill(p.ice)
+                        .animate(true),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !cancelling,
+                            Button::new(i18n::tr("取消任务", "Cancel Task")).fill(p.surface_soft),
+                        )
+                        .clicked()
+                    {
+                        request_cancel = true;
+                    }
                 });
             });
 
-        if !open {
-            self.frame_dialog = None;
-            return;
-        }
-        if quick_upload_private
-            && let Some(path) = rfd::FileDialog::new()
-                .set_title(i18n::tr("选择私有 Logo 图片", "Select Private Logo Image"))
-                .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-                .pick_file()
-        {
-            match frame_watermark::import_logo_file(&path, "private_logo") {
-                Ok(saved_path) => {
-                    self.settings.frame_logo.private_logo_path = Some(saved_path);
-                    self.settings.save();
-                    if let Some(dialog) = self.frame_dialog.as_mut() {
-                        dialog.preview_dirty = true;
-                    }
-                    self.set_toast(
-                        ToastKind::Success,
-                        i18n::tr(
-                            "私有 Logo 已绑定并刷新预览",
-                            "Private logo applied & preview updated",
-                        ),
-                    );
-                }
-                Err(err) => self.set_toast(ToastKind::Error, err),
-            }
-        }
-        if let Some(brand) = quick_upload_brand
-            && let Some(path) = rfd::FileDialog::new()
-                .set_title(if i18n::is_en() {
-                    format!("Select Logo Image for {brand}")
-                } else {
-                    format!("选择 {brand} 品牌商标图片")
-                })
-                .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-                .pick_file()
-        {
-            match frame_watermark::import_logo_file(&path, &brand) {
-                Ok(saved_path) => {
-                    if let Some(existing) = self
-                        .settings
-                        .frame_logo
-                        .brand_rules
-                        .iter_mut()
-                        .find(|r| r.keyword.eq_ignore_ascii_case(&brand))
-                    {
-                        existing.logo_path = saved_path;
-                    } else {
-                        self.settings.frame_logo.brand_rules.push(BrandLogoRule {
-                            keyword: brand.clone(),
-                            logo_path: saved_path,
-                        });
-                    }
-                    self.settings.save();
-                    if let Some(dialog) = self.frame_dialog.as_mut() {
-                        dialog.preview_dirty = true;
-                    }
-                    self.set_toast(
-                        ToastKind::Success,
-                        if i18n::is_en() {
-                            format!("Logo bound for {brand} & preview updated")
-                        } else {
-                            format!("已为 {brand} 绑定自定义商标并刷新预览")
-                        },
-                    );
-                }
-                Err(err) => self.set_toast(ToastKind::Error, err),
-            }
-        }
-        if open_logo_settings {
-            self.frame_dialog = None;
-            self.open_settings();
-            self.settings_section = super::settings::SettingsSection::Workflow;
-            return;
-        }
-        if export_single {
-            self.start_frame_export(false);
-        } else if export_batch {
-            self.start_frame_export(true);
+        if request_cancel {
+            task.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -1410,6 +679,7 @@ impl ExifStudioApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui::{Align, Layout, Rect, ScrollArea, Sense, TextEdit};
 
     #[test]
     fn anchored_two_pane_modal_does_not_oscillate_horizontally() {

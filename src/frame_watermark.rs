@@ -9,7 +9,7 @@ use image::{DynamicImage, ExtendedColorType, ImageFormat, ImageReader, Limits, R
 use serde::{Deserialize, Serialize};
 
 use crate::i18n;
-use crate::model::{MediaEntry, format_friendly_datetime};
+use crate::model::MediaEntry;
 use crate::platform;
 use crate::watermark::{self, VisualRecord};
 
@@ -86,6 +86,9 @@ pub struct FrameLogoSettings {
     pub brand_rules: Vec<BrandLogoRule>,
 }
 
+static FRAME_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static FRAME_OUT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Clone, Debug)]
 pub struct FrameMetadata {
     pub make: String,
@@ -93,6 +96,12 @@ pub struct FrameMetadata {
     pub lens: String,
     pub params_line: String,
     pub date_line: String,
+    /// True only when real EXIF Make/Model exists (prevents filename stem false brand matches).
+    pub has_camera_exif: bool,
+}
+
+fn format_frame_date(dt: &chrono::NaiveDateTime) -> String {
+    dt.format("%Y.%m.%d %H:%M").to_string()
 }
 
 impl FrameMetadata {
@@ -103,7 +112,9 @@ impl FrameMetadata {
             .unwrap_or_default()
             .trim()
             .to_string();
-        let model = entry.camera_label().unwrap_or_else(|| entry.name.clone());
+        let camera_label = entry.camera_label();
+        let has_camera_exif = camera_label.is_some();
+        let model = camera_label.unwrap_or_else(|| entry.name.clone());
         let lens = info
             .and_then(|i| i.lens.clone())
             .unwrap_or_default()
@@ -118,7 +129,7 @@ impl FrameMetadata {
         );
         let date_line = entry
             .taken_at()
-            .map(|dt| format_friendly_datetime(&dt))
+            .map(|dt| format_frame_date(&dt))
             .unwrap_or_default();
         Self {
             make,
@@ -126,24 +137,20 @@ impl FrameMetadata {
             lens,
             params_line,
             date_line,
+            has_camera_exif,
         }
     }
 
     pub fn from_path(path: &Path) -> Self {
         let (info, _) = crate::exif_io::read_image_info(path);
         let make = info.make.clone().unwrap_or_default().trim().to_string();
-        let model = match (info.make.as_deref(), info.model.as_deref()) {
-            (Some(mk), Some(md)) if md.to_lowercase().contains(&mk.to_lowercase()) => {
-                md.trim().to_string()
-            }
-            (Some(mk), Some(md)) => format!("{} {}", mk.trim(), md.trim()),
-            (None, Some(md)) => md.trim().to_string(),
-            (Some(mk), None) => mk.trim().to_string(),
-            (None, None) => path
-                .file_stem()
+        let camera_label = info.camera_label();
+        let has_camera_exif = camera_label.is_some();
+        let model = camera_label.unwrap_or_else(|| {
+            path.file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Lumina EXIF".to_string()),
-        };
+                .unwrap_or_else(|| "Lumina EXIF".to_string())
+        });
         let lens = info.lens.clone().unwrap_or_default().trim().to_string();
         let params_line = build_params_line(
             info.focal_length,
@@ -154,7 +161,7 @@ impl FrameMetadata {
         );
         let date_line = info
             .taken_at
-            .map(|dt| format_friendly_datetime(&dt))
+            .map(|dt| format_frame_date(&dt))
             .unwrap_or_default();
         Self {
             make,
@@ -162,6 +169,7 @@ impl FrameMetadata {
             lens,
             params_line,
             date_line,
+            has_camera_exif,
         }
     }
 }
@@ -538,6 +546,41 @@ pub fn default_frame_output_path(
     Ok(candidate)
 }
 
+fn reserve_frame_output_path(source: &Path, folder: &str, as_png: bool) -> Result<PathBuf, String> {
+    let _guard = FRAME_OUT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let folder = watermark::validate_folder_name(folder)?;
+    let parent = source.parent().unwrap_or_else(|| Path::new("."));
+    let out_dir = parent.join(folder);
+    fs::create_dir_all(&out_dir).map_err(|e| format!("无法创建输出目录：{e}"))?;
+    let stem = source
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "photo".to_string());
+    let ext = if as_png { "png" } else { "jpg" };
+    let mut candidate = out_dir.join(format!("{stem}.framed.{ext}"));
+    let mut suffix = 1u32;
+    loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                candidate = out_dir.join(format!("{stem}.framed-{suffix}.{ext}"));
+                suffix += 1;
+                if suffix > 10_000 {
+                    return Err("同名输出文件过多，已中止".to_string());
+                }
+            }
+            Err(err) => return Err(format!("无法创建输出文件：{err}")),
+        }
+    }
+}
+
 /// 预览专用：先按最大边长缩放原图，再渲染完整画框效果（几十毫秒出预览）。
 pub fn render_preview(
     source: &Path,
@@ -569,9 +612,34 @@ pub fn export_framed(
     let embed_text = options.embed_invisible_text.trim();
     let wants_invisible = !embed_text.is_empty();
     let as_png = wants_invisible && options.dual_format == DualWatermarkFormat::LosslessPng;
-    let output = default_frame_output_path(source, folder, as_png)?;
+    let output = reserve_frame_output_path(source, folder, as_png)?;
+    let res = export_framed_to_reserved(
+        source,
+        &output,
+        meta,
+        options,
+        embed_text,
+        wants_invisible,
+        as_png,
+    );
+    if res.is_err() {
+        let _ = fs::remove_file(&output);
+    }
+    res
+}
+
+fn export_framed_to_reserved(
+    source: &Path,
+    output: &Path,
+    meta: &FrameMetadata,
+    options: &FrameRenderOptions,
+    embed_text: &str,
+    wants_invisible: bool,
+    as_png: bool,
+) -> Result<FrameExportOutcome, String> {
     let orientation = crate::exif_io::read_image_info(source).0.orientation;
-    let decoded = apply_orientation(decode_image(source)?, orientation);
+    let (raw_img, icc) = decode_image_with_icc(source)?;
+    let decoded = apply_orientation(raw_img, orientation);
     let img = match options.output_resolution.max_edge() {
         Some(limit) if decoded.width().max(decoded.height()) > limit => {
             let ratio = limit as f32 / decoded.width().max(decoded.height()) as f32;
@@ -584,31 +652,28 @@ pub fn export_framed(
         _ => decoded.to_rgba8(),
     };
     let framed = render_frame_image(&img, meta, options);
-
-    let Some(parent) = output.parent() else {
-        return Err("输出路径没有父目录".to_string());
-    };
-    fs::create_dir_all(parent).map_err(|e| format!("无法创建输出目录：{e}"))?;
+    let (fw, fh) = framed.dimensions();
 
     if as_png {
-        let outcome = watermark::embed_rgba_to_file(
+        let outcome = watermark::embed_rgba_to_file_with_icc(
             framed,
             source,
-            &output,
+            output,
             embed_text,
             &options.embed_invisible_passphrase,
             options.embed_robust,
+            icc.as_deref(),
         )?;
-        copy_exif_orientation_reset(source, &output);
         Ok(FrameExportOutcome {
             path: outcome.path,
             invisible_record: Some(outcome.record),
         })
     } else {
-        let tmp = output.with_extension(format!("tmp-{}", std::process::id()));
+        let seq = FRAME_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = output.with_extension(format!("tmp-{}-{seq}", std::process::id()));
         let res = (|| -> Result<(), String> {
+            use image::ImageEncoder;
             let mut file = File::create(&tmp).map_err(|e| format!("无法创建输出文件：{e}"))?;
-            let (fw, fh) = framed.dimensions();
             let mut rgb = Vec::with_capacity((fw as usize) * (fh as usize) * 3);
             for px in framed.pixels() {
                 rgb.push(px[0]);
@@ -616,21 +681,25 @@ pub fn export_framed(
                 rgb.push(px[2]);
             }
             let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 92);
+            if let Some(profile) = icc {
+                let _ = encoder.set_icc_profile(profile);
+            }
             encoder
-                .encode(&rgb, fw, fh, ExtendedColorType::Rgb8)
+                .write_image(&rgb, fw, fh, ExtendedColorType::Rgb8)
                 .map_err(|e| format!("写入 JPEG 失败：{e}"))?;
             file.sync_all().map_err(|e| format!("同步文件失败：{e}"))?;
-            fs::rename(&tmp, &output).map_err(|e| format!("保存文件失败：{e}"))
+            drop(file);
+            fs::rename(&tmp, output).map_err(|e| format!("保存文件失败：{e}"))
         })();
         if let Err(err) = res {
             let _ = fs::remove_file(&tmp);
             return Err(err);
         }
-        copy_exif_orientation_reset(source, &output);
+        copy_exif_orientation_reset(source, output, fw, fh);
         let invisible_record = if wants_invisible {
             Some(watermark::register_visual_fingerprint_for_rgba(
                 &framed,
-                &output,
+                output,
                 embed_text,
                 &options.embed_invisible_passphrase,
                 options.embed_robust,
@@ -639,7 +708,7 @@ pub fn export_framed(
             None
         };
         Ok(FrameExportOutcome {
-            path: output,
+            path: output.to_path_buf(),
             invisible_record,
         })
     }
@@ -652,7 +721,12 @@ pub fn render_frame_image(
 ) -> RgbaImage {
     let (pw, ph) = photo.dimensions();
     let short_side = pw.min(ph).max(240) as f32;
-    let resolved_logo = resolve_logo(&options.logo, &meta.make, &meta.model);
+    let (brand_make, brand_model) = if meta.has_camera_exif {
+        (meta.make.as_str(), meta.model.as_str())
+    } else {
+        ("", "")
+    };
+    let resolved_logo = resolve_logo(&options.logo, brand_make, brand_model);
 
     let title_text = if meta.model.trim().is_empty() {
         "Lumina EXIF".to_string()
@@ -790,11 +864,10 @@ pub fn render_frame_image(
             let mut cursor_y = bar_top + bar_h as f32 * 0.16;
 
             if !matches!(resolved_logo, ResolvedLogo::None) {
-                let lx = (center_x - logo_size as f32 * 0.5).round() as i32;
-                draw_resolved_logo(
+                draw_resolved_logo_centered(
                     &mut canvas,
                     &resolved_logo,
-                    lx,
+                    center_x,
                     cursor_y as i32,
                     logo_size,
                     false,
@@ -804,6 +877,7 @@ pub fn render_frame_image(
                 cursor_y += bar_h as f32 * 0.06;
             }
 
+            let max_text_w = (out_w as f32 - side as f32 * 2.0).max(40.0);
             let title_px = (bar_h as f32 * 0.18).clamp(13.0, 110.0);
             let sub_px = (bar_h as f32 * 0.125).clamp(10.0, 76.0);
             let line1 = if subtitle_text.is_empty() {
@@ -811,27 +885,29 @@ pub fn render_frame_image(
             } else {
                 format!("{title_text}  ·  {subtitle_text}")
             };
+            let (fit_line1, fit_title_px) = fit_text_to_width(&line1, title_px, max_text_w);
             draw_text_centered(
                 &mut canvas,
-                &line1,
+                &fit_line1,
                 center_x,
                 cursor_y,
-                title_px,
+                fit_title_px,
                 Rgba([24, 26, 32, 255]),
                 true,
             );
-            cursor_y += title_px * 1.38;
+            cursor_y += fit_title_px * 1.38;
             let line2 = if date_text.is_empty() {
                 params_text
             } else {
                 format!("{params_text}   |   {date_text}")
             };
+            let (fit_line2, fit_sub_px) = fit_text_to_width(&line2, sub_px, max_text_w);
             draw_text_centered(
                 &mut canvas,
-                &line2,
+                &fit_line2,
                 center_x,
                 cursor_y,
-                sub_px,
+                fit_sub_px,
                 Rgba([112, 116, 126, 255]),
                 false,
             );
@@ -864,86 +940,197 @@ fn draw_footer_bar(
     let pad = (width as f32 * 0.032).clamp(14.0, 160.0);
     let title_px = (height as f32 * 0.255).clamp(13.0, 128.0);
     let sub_px = (height as f32 * 0.175).clamp(10.0, 86.0);
+    let left_x = x0 as f32 + pad;
+    let right_edge = (x0 + width) as f32 - pad;
+    let gap = (height as f32 * 0.14).clamp(8.0, 56.0);
+
+    // Measure right column first so left text never collides with divider/logo/params on portraits.
+    let params_max_w = (width as f32 * 0.48).max(60.0);
+    let (fit_params, fit_params_px) = fit_text_to_width(params, title_px * 0.92, params_max_w);
+    let (fit_date, fit_date_px) = fit_text_to_width(date, sub_px, params_max_w);
+    let params_w = measure_text_width(&fit_params, fit_params_px);
+    let date_w = if fit_date.is_empty() {
+        0.0
+    } else {
+        measure_text_width(&fit_date, fit_date_px)
+    };
+    let right_col_w = params_w.max(date_w);
+    let right_col_x = (right_edge - right_col_w).max(left_x + width as f32 * 0.35);
+
+    // Compute logo slot width accurately (handles wide custom wordmarks up to 2.2 * logo_h).
+    let logo_h = (height as f32 * 0.44).round().clamp(20.0, 200.0) as u32;
+    let logo_draw_w = resolved_logo_width(logo, logo_h);
+    let div_w = (height as f32 * 0.015).round().clamp(1.0, 5.0) as i32;
+    let div_x = (right_col_x - gap).round() as i32;
+    let logo_right_edge = div_x as f32 - gap;
+    let show_logo = !matches!(logo, ResolvedLogo::None)
+        && (logo_right_edge - logo_draw_w as f32) > left_x + width as f32 * 0.22;
+
+    let left_limit_x = if show_logo {
+        logo_right_edge - logo_draw_w as f32 - gap
+    } else {
+        right_col_x - gap
+    };
+    let max_left_w = (left_limit_x - left_x).max(40.0);
+
+    let (fit_title, fit_title_px) = fit_text_to_width(title, title_px, max_left_w);
+    let (fit_sub, fit_sub_px) = fit_text_to_width(subtitle, sub_px, max_left_w);
 
     // 左侧：机身（主行）+ 镜头/自定义签名（副行）
-    let left_x = x0 as f32 + pad;
-    if subtitle.is_empty() {
-        let ty = y0 as f32 + (height as f32 - title_px) * 0.5;
-        draw_text_left(canvas, title, left_x, ty, title_px, pal.primary, true);
-    } else {
-        let block_h = title_px + sub_px * 1.35;
-        let top_y = y0 as f32 + (height as f32 - block_h) * 0.5;
-        draw_text_left(canvas, title, left_x, top_y, title_px, pal.primary, true);
+    if fit_sub.is_empty() {
+        let ty = y0 as f32 + (height as f32 - fit_title_px) * 0.5;
         draw_text_left(
             canvas,
-            subtitle,
+            &fit_title,
             left_x,
-            top_y + title_px * 1.24,
-            sub_px,
+            ty,
+            fit_title_px,
+            pal.primary,
+            true,
+        );
+    } else {
+        let block_h = fit_title_px + fit_sub_px * 1.35;
+        let top_y = y0 as f32 + (height as f32 - block_h) * 0.5;
+        draw_text_left(
+            canvas,
+            &fit_title,
+            left_x,
+            top_y,
+            fit_title_px,
+            pal.primary,
+            true,
+        );
+        draw_text_left(
+            canvas,
+            &fit_sub,
+            left_x,
+            top_y + fit_title_px * 1.24,
+            fit_sub_px,
             pal.secondary,
             false,
         );
     }
 
-    // 右侧：参数（主行）+ 拍摄时间（副行），以及参数左侧的竖分割线 + 商标徽章
-    let right_edge = (x0 + width) as f32 - pad;
-    let params_w = measure_text_width(params, title_px * 0.92);
-    let date_w = if date.is_empty() {
-        0.0
-    } else {
-        measure_text_width(date, sub_px)
-    };
-    let right_col_w = params_w.max(date_w);
-    let right_col_x = (right_edge - right_col_w).max(left_x + width as f32 * 0.35);
-
-    if date.is_empty() {
-        let py = y0 as f32 + (height as f32 - title_px * 0.92) * 0.5;
+    // 右侧：参数（主行）+ 拍摄时间（副行）
+    if fit_date.is_empty() {
+        let py = y0 as f32 + (height as f32 - fit_params_px) * 0.5;
         draw_text_left(
             canvas,
-            params,
+            &fit_params,
             right_col_x,
             py,
-            title_px * 0.92,
+            fit_params_px,
             pal.primary,
             true,
         );
     } else {
-        let block_h = title_px * 0.92 + sub_px * 1.35;
+        let block_h = fit_params_px + fit_date_px * 1.35;
         let top_y = y0 as f32 + (height as f32 - block_h) * 0.5;
         draw_text_left(
             canvas,
-            params,
+            &fit_params,
             right_col_x,
             top_y,
-            title_px * 0.92,
+            fit_params_px,
             pal.primary,
             true,
         );
         draw_text_left(
             canvas,
-            date,
+            &fit_date,
             right_col_x,
-            top_y + title_px * 1.18,
-            sub_px,
+            top_y + fit_params_px * 1.18,
+            fit_date_px,
             pal.secondary,
             false,
         );
     }
 
     // 商标徽章 + 竖直分割线（紧贴右侧参数列左侧）
-    if !matches!(logo, ResolvedLogo::None) {
-        let gap = (height as f32 * 0.14).clamp(8.0, 56.0);
-        let div_x = (right_col_x - gap).round() as i32;
+    if !matches!(logo, ResolvedLogo::None) && show_logo {
         let div_h = (height as f32 * 0.42).round() as i32;
         let div_y0 = y0 as i32 + (height as i32 - div_h) / 2;
-        let div_w = (height as f32 * 0.015).round().clamp(1.0, 5.0) as i32;
         fill_rect(canvas, div_x, div_y0, div_w, div_h, pal.divider);
 
-        let logo_h = (height as f32 * 0.44).round().clamp(20.0, 200.0) as u32;
-        let logo_x = (div_x as f32 - gap - logo_h as f32).round() as i32;
+        let logo_x = (logo_right_edge - logo_h as f32).round() as i32;
         let logo_y = y0 as i32 + (height as i32 - logo_h as i32) / 2;
-        if logo_x > (left_x + width as f32 * 0.25) as i32 {
-            draw_resolved_logo(canvas, logo, logo_x, logo_y, logo_h, pal.dark_bg);
+        draw_resolved_logo(canvas, logo, logo_x, logo_y, logo_h, pal.dark_bg);
+    }
+}
+
+fn fit_text_to_width(text: &str, base_px: f32, max_width: f32) -> (String, f32) {
+    if text.is_empty() || max_width <= 0.0 {
+        return (String::new(), base_px);
+    }
+    let w = measure_text_width(text, base_px);
+    if w <= max_width {
+        return (text.to_string(), base_px);
+    }
+    let min_px = (base_px * 0.72).max(10.0);
+    let scaled_px = (base_px * (max_width / w)).max(min_px);
+    if measure_text_width(text, scaled_px) <= max_width {
+        return (text.to_string(), scaled_px);
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let candidate = format!("{}…", chars.iter().collect::<String>().trim_end());
+        if measure_text_width(&candidate, scaled_px) <= max_width {
+            return (candidate, scaled_px);
+        }
+    }
+    ("…".to_string(), scaled_px)
+}
+
+fn resolved_logo_width(logo: &ResolvedLogo, size: u32) -> u32 {
+    match logo {
+        ResolvedLogo::None => 0,
+        ResolvedLogo::Parody(_) => size,
+        ResolvedLogo::CustomImage(path) => {
+            if let Ok((sw, sh)) = image::image_dimensions(path)
+                && sw > 0
+                && sh > 0
+            {
+                let max_w = (size as f32 * 2.2) as u32;
+                let scale = (size as f32 / sh as f32).min(max_w as f32 / sw as f32);
+                (sw as f32 * scale).round().max(1.0) as u32
+            } else {
+                size
+            }
+        }
+    }
+}
+
+fn draw_resolved_logo_centered(
+    canvas: &mut RgbaImage,
+    logo: &ResolvedLogo,
+    center_x: f32,
+    y0: i32,
+    size: u32,
+    dark_bg: bool,
+) {
+    match logo {
+        ResolvedLogo::None => {}
+        ResolvedLogo::CustomImage(path) => {
+            if let Ok(img) = decode_image(path) {
+                let src = img.to_rgba8();
+                let (sw, sh) = src.dimensions();
+                if sw > 0 && sh > 0 {
+                    let max_w = (size as f32 * 2.2) as u32;
+                    let scale = (size as f32 / sh as f32).min(max_w as f32 / sw as f32);
+                    let dw = (sw as f32 * scale).round().max(1.0) as u32;
+                    let dh = (sh as f32 * scale).round().max(1.0) as u32;
+                    let resized = image::imageops::resize(&src, dw, dh, FilterType::Lanczos3);
+                    let draw_x = (center_x - dw as f32 * 0.5).round() as i32;
+                    let draw_y = y0 + (size as i32 - dh as i32) / 2;
+                    blit_alpha(canvas, &resized, draw_x, draw_y);
+                }
+            }
+        }
+        ResolvedLogo::Parody(badge) => {
+            let emblem = render_parody_badge(*badge, size, dark_bg);
+            let draw_x = (center_x - size as f32 * 0.5).round() as i32;
+            blit_alpha(canvas, &emblem, draw_x, y0);
         }
     }
 }
@@ -1692,6 +1879,22 @@ fn system_font() -> Option<&'static FontVec> {
                     return Some(font);
                 }
             }
+            const LATIN_FALLBACKS: &[&str] = &[
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+                "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                r"C:\Windows\Fonts\segoeui.ttf",
+                r"C:\Windows\Fonts\arial.ttf",
+            ];
+            for candidate in LATIN_FALLBACKS {
+                if let Ok(bytes) = fs::read(candidate)
+                    && let Ok(font) = FontVec::try_from_vec(bytes)
+                {
+                    return Some(font);
+                }
+            }
             None
         })
         .as_ref()
@@ -1787,25 +1990,23 @@ fn build_params_line(
     iso: Option<u32>,
 ) -> String {
     let mut parts = Vec::new();
-    if let Some(f) = focal {
+    if let Some(f) = focal.filter(|v| v.is_finite() && *v > 0.0) {
         parts.push(format!("{}mm", trim_zero(f)));
-    } else if let Some(f35) = focal_35 {
+    } else if let Some(f35) = focal_35.filter(|v| *v > 0) {
         parts.push(format!("{f35}mm"));
     }
-    if let Some(a) = aperture {
+    if let Some(a) = aperture.filter(|v| v.is_finite() && *v > 0.0) {
         parts.push(format!("f/{}", trim_zero(a)));
     }
-    if let Some(t) = shutter
-        && t > 0.0
-    {
+    if let Some(t) = shutter.filter(|v| v.is_finite() && *v > 0.0) {
         if t < 0.5 {
             parts.push(format!("1/{}s", (1.0 / t).round() as u32));
         } else {
             parts.push(format!("{}s", trim_zero(t)));
         }
     }
-    if let Some(iso_val) = iso {
-        parts.push(format!("ISO{iso_val}"));
+    if let Some(iso_val) = iso.filter(|v| *v > 0) {
+        parts.push(format!("ISO {iso_val}"));
     }
     parts.join("  ")
 }
@@ -1815,7 +2016,8 @@ fn trim_zero(v: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-fn decode_image(path: &Path) -> Result<DynamicImage, String> {
+fn decode_image_with_icc(path: &Path) -> Result<(DynamicImage, Option<Vec<u8>>), String> {
+    use image::ImageDecoder;
     let file = File::open(path).map_err(|e| format!("无法打开图片：{e}"))?;
     let mut reader = ImageReader::new(BufReader::new(file))
         .with_guessed_format()
@@ -1825,7 +2027,16 @@ fn decode_image(path: &Path) -> Result<DynamicImage, String> {
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(768 * 1024 * 1024);
     reader.limits(limits);
-    reader.decode().map_err(|e| format!("无法解码图片：{e}"))
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("无法解码图片：{e}"))?;
+    let icc = decoder.icc_profile().ok().flatten();
+    let img = DynamicImage::from_decoder(decoder).map_err(|e| format!("无法解码图片：{e}"))?;
+    Ok((img, icc))
+}
+
+fn decode_image(path: &Path) -> Result<DynamicImage, String> {
+    decode_image_with_icc(path).map(|(img, _)| img)
 }
 
 fn apply_orientation(image: DynamicImage, orientation: u16) -> DynamicImage {
@@ -1841,10 +2052,32 @@ fn apply_orientation(image: DynamicImage, orientation: u16) -> DynamicImage {
     }
 }
 
-fn copy_exif_orientation_reset(source: &Path, output: &Path) {
-    if let Ok(mut metadata) = little_exif::metadata::Metadata::new_from_path(source) {
-        metadata.set_tag(little_exif::exif_tag::ExifTag::Orientation(vec![1]));
-        let _ = metadata.write_to_file(output);
+fn copy_exif_orientation_reset(source: &Path, output: &Path, out_width: u32, out_height: u32) {
+    let Ok(src_bytes) = fs::read(source) else {
+        return;
+    };
+    let mut cursor = std::io::Cursor::new(&src_bytes);
+    let Some(src_ext) = little_exif::filetype::FileExtension::auto_detect(&mut cursor) else {
+        return;
+    };
+    let Ok(mut metadata) = little_exif::metadata::Metadata::new_from_vec(&src_bytes, src_ext)
+    else {
+        return;
+    };
+    metadata.set_tag(little_exif::exif_tag::ExifTag::Orientation(vec![1]));
+    metadata.set_tag(little_exif::exif_tag::ExifTag::ExifImageWidth(vec![
+        out_width,
+    ]));
+    metadata.set_tag(little_exif::exif_tag::ExifTag::ExifImageHeight(vec![
+        out_height,
+    ]));
+    if let Ok(mut out_bytes) = fs::read(output) {
+        let mut out_cursor = std::io::Cursor::new(&out_bytes);
+        if let Some(out_ext) = little_exif::filetype::FileExtension::auto_detect(&mut out_cursor)
+            && metadata.write_to_vec(&mut out_bytes, out_ext).is_ok()
+        {
+            let _ = fs::write(output, out_bytes);
+        }
     }
 }
 
@@ -2059,8 +2292,9 @@ mod tests {
             make: "LEICA".to_string(),
             model: "LEICA Q3".to_string(),
             lens: "SUMMILUX 28mm f/1.7".to_string(),
-            params_line: "28mm  f/1.7  1/1000s  ISO100".to_string(),
+            params_line: "28mm  f/1.7  1/1000s  ISO 100".to_string(),
             date_line: "2026.12.15 17:00".to_string(),
+            has_camera_exif: true,
         };
 
         for style in FrameStyle::ALL {
@@ -2120,6 +2354,36 @@ mod tests {
             }
             other => panic!("expected Visual recognition hit, got {other:?}"),
         }
+
+        // Filename stem "apple_pie.png" without camera EXIF must NOT match Apple badge.
+        let apple_path = dir.path().join("apple_pie.png");
+        RgbaImage::from_pixel(320, 240, Rgba([80, 120, 160, 255]))
+            .save(&apple_path)
+            .unwrap();
+        let apple_meta = FrameMetadata::from_path(&apple_path);
+        assert!(!apple_meta.has_camera_exif);
+        let rendered_apple = render_preview(
+            &apple_path,
+            &apple_meta,
+            &FrameRenderOptions::default(),
+            320,
+        )
+        .unwrap();
+        assert!(rendered_apple.height() > 240);
+
+        // Concurrent same-stem exports (.jpg and .png) must produce distinct files without collision.
+        let jpg_src = dir.path().join("DSC0001.jpg");
+        let png_src = dir.path().join("DSC0001.png");
+        img.save(&jpg_src).unwrap();
+        img.save(&png_src).unwrap();
+        let opts = FrameRenderOptions::default();
+        let (r1, r2) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| export_framed(&jpg_src, "framed_conc", &meta, &opts));
+            let h2 = s.spawn(|| export_framed(&png_src, "framed_conc", &meta, &opts));
+            (h1.join().unwrap().unwrap(), h2.join().unwrap().unwrap())
+        });
+        assert_ne!(r1.path, r2.path);
+        assert!(r1.path.exists() && r2.path.exists());
     }
 
     #[test]

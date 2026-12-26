@@ -417,8 +417,6 @@ struct VisionEntry {
     size: u64,
     modified_ns: i64,
     orientation: u16,
-    width: u32,
-    height: u32,
 }
 
 fn supported_entry(entry: &MediaEntry) -> Option<VisionEntry> {
@@ -431,8 +429,6 @@ fn supported_entry(entry: &MediaEntry) -> Option<VisionEntry> {
         size: entry.size,
         modified_ns: entry.modified_ns(),
         orientation: image.map(|value| value.orientation).unwrap_or(1),
-        width: image.and_then(|value| value.width).unwrap_or(0),
-        height: image.and_then(|value| value.height).unwrap_or(0),
     })
 }
 
@@ -636,6 +632,10 @@ fn run_analysis(
     let mut cached = Vec::new();
     let mut missing = Vec::new();
     for entry in entries {
+        if cancel.load(Ordering::Relaxed) {
+            cache.save();
+            return;
+        }
         let needs_content_hash = size_counts.get(&entry.size).copied().unwrap_or(0) >= 2;
         if let Some(mut fingerprint) = cache.lookup(&entry.path, entry.size, entry.modified_ns) {
             if needs_content_hash && fingerprint.content_hash.is_none() {
@@ -902,13 +902,7 @@ fn fingerprint_entry_from_bytes(
         .decode()
         .map_err(|error| format!("无法解码图片：{error}"))?;
     let oriented = apply_orientation(decoded, entry.orientation);
-    let (mut width, mut height) = (entry.width, entry.height);
-    if width == 0 || height == 0 {
-        width = oriented.width();
-        height = oriented.height();
-    } else if (5..=8).contains(&entry.orientation) {
-        std::mem::swap(&mut width, &mut height);
-    }
+    let (width, height) = oriented.dimensions();
     let features = fingerprint_image(&oriented, width, height);
     drop(oriented);
     // 复用同一份内存字节直接算 SHA-256，彻底消灭 SMB 二次重读整文件
@@ -929,13 +923,7 @@ fn fingerprint_entry(entry: &VisionEntry, needs_content_hash: bool) -> Result<Fi
     }
     let decoded = decode_full_source(&entry.path)?;
     let oriented = apply_orientation(decoded, entry.orientation);
-    let (mut width, mut height) = (entry.width, entry.height);
-    if width == 0 || height == 0 {
-        width = oriented.width();
-        height = oriented.height();
-    } else if (5..=8).contains(&entry.orientation) {
-        std::mem::swap(&mut width, &mut height);
-    }
+    let (width, height) = oriented.dimensions();
     let features = fingerprint_image(&oriented, width, height);
     let content_hash = if needs_content_hash {
         sha256_file(&entry.path).ok()
@@ -1070,8 +1058,8 @@ fn measure_optical_sharpness(image: &DynamicImage) -> f32 {
         ));
         let qw = (w / 3).clamp(96, 192).min(w);
         let qh = (h / 3).clamp(96, 192).min(h);
-        let xs = [w / 6, w.saturating_sub(w / 6 + qw)];
-        let ys = [h / 6, h.saturating_sub(h / 6 + qh)];
+        let xs = [(w / 6).min(w - qw), w.saturating_sub(w / 6 + qw)];
+        let ys = [(h / 6).min(h - qh), h.saturating_sub(h / 6 + qh)];
         for &py in &ys {
             for &px in &xs {
                 patch_scores.push(patch_focus_energy(image, px, py, qw, qh));
@@ -1380,6 +1368,9 @@ fn build_report_from_arc(
 struct UnionFind {
     parent: Vec<usize>,
     anchor: Vec<usize>,
+    /// Earliest/lowest-scored anchor kept so an increasing-score chain cannot drag the anchor across unrelated photos.
+    origin: Vec<usize>,
+    size: Vec<usize>,
 }
 
 impl UnionFind {
@@ -1388,6 +1379,8 @@ impl UnionFind {
         Self {
             parent: (0..n).collect(),
             anchor: (0..n).collect(),
+            origin: (0..n).collect(),
+            size: vec![1; n],
         }
     }
 
@@ -1410,8 +1403,15 @@ impl UnionFind {
         } else {
             self.anchor[rb]
         };
+        let worst = if scores[self.origin[ra]] <= scores[self.origin[rb]] {
+            self.origin[ra]
+        } else {
+            self.origin[rb]
+        };
         self.parent[rb] = ra;
         self.anchor[ra] = best;
+        self.origin[ra] = worst;
+        self.size[ra] += self.size[rb];
     }
 }
 
@@ -1448,7 +1448,7 @@ fn duplicate_groups(
     // Phase 2: Perceptual similarity edges (skipped in ExactOnly mode).
     if sensitivity != DuplicateSensitivity::ExactOnly {
         let cfg = sensitivity.thresholds();
-        let guard_cfg = DuplicateSensitivity::Loose.thresholds();
+        let guard_cfg = sensitivity.thresholds();
         let mut edges: Vec<(usize, usize, u8)> = Vec::new();
 
         if n <= EXACT_PAIRWISE_LIMIT {
@@ -1527,9 +1527,15 @@ fn duplicate_groups(
             }
             let anchor_i = uf.anchor[ri];
             let anchor_j = uf.anchor[rj];
-            if anchor_i == i && anchor_j == j
-                || evaluate_pair(&items[anchor_i].1, &items[anchor_j].1, guard_cfg).is_some()
-            {
+            let origin_i = uf.origin[ri];
+            let origin_j = uf.origin[rj];
+            let both_singletons = uf.size[ri] == 1 && uf.size[rj] == 1;
+            let guard_ok = both_singletons
+                || (evaluate_pair(&items[anchor_i].1, &items[anchor_j].1, guard_cfg).is_some()
+                    && evaluate_pair(&items[origin_i].1, &items[origin_j].1, guard_cfg).is_some()
+                    && evaluate_pair(&items[anchor_i].1, &items[origin_j].1, guard_cfg).is_some()
+                    && evaluate_pair(&items[origin_i].1, &items[anchor_j].1, guard_cfg).is_some());
+            if guard_ok {
                 uf.union(ri, rj, &scores);
             }
         }
@@ -2027,13 +2033,13 @@ impl VisionCache {
     }
 
     pub fn save(&self) {
-        if !self.dirty.load(Ordering::Relaxed) {
-            return;
-        }
         let _guard = self
             .save_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.dirty.load(Ordering::Relaxed) {
+            return;
+        }
         let snapshot = {
             let mut records = self
                 .records
@@ -2055,11 +2061,15 @@ impl VisionCache {
     }
 
     pub fn clear(&self) {
+        let _guard = self
+            .save_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.records
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
-        self.dirty.store(false, Ordering::Relaxed);
+        self.dirty.store(false, Ordering::Release);
         let _ = fs::remove_file(&self.path);
     }
 
@@ -2360,5 +2370,69 @@ mod tests {
         assert!(report.groups.is_empty());
         let loose = report.recluster(DuplicateSensitivity::Balanced);
         assert_eq!(loose.groups.len(), 1);
+    }
+
+    #[test]
+    fn optical_sharpness_handles_thin_banners_and_strips() {
+        for (w, h) in [
+            (1920, 100),
+            (728, 90),
+            (100, 800),
+            (400, 6),
+            (400, 114),
+            (114, 400),
+        ] {
+            let img = DynamicImage::ImageRgb8(image::ImageBuffer::from_fn(w, h, |x, y| {
+                image::Rgb([(x % 255) as u8, (y % 255) as u8, ((x ^ y) % 255) as u8])
+            }));
+            let score = measure_optical_sharpness(&img);
+            assert!(
+                score.is_finite() && (0.0..=1.0).contains(&score),
+                "dims=({w},{h}) score={score}"
+            );
+        }
+    }
+
+    #[test]
+    fn union_find_guard_blocks_increasing_score_drift_chain() {
+        let make_fp = |phash: u64, dhash: u64, size: u64| Fingerprint {
+            size,
+            modified_ns: 1,
+            content_hash: None,
+            features: VisualFeatures {
+                phash,
+                dhash_h: dhash,
+                dhash_v: 0,
+                width: 2400,
+                height: 1600,
+                aspect: 1.5,
+                color_grid: vec![128; 48],
+                avg_rgb: [120, 120, 120],
+                sharpness: 0.5,
+                brightness: 0.5,
+                contrast: 0.5,
+                clipped: 0.0,
+                highlight_clip: 0.0,
+                shadow_clip: 0.0,
+                quality: 0.5,
+            },
+        };
+        // Each step differs by 5 bits in pHash (passes Strict <= 6), increasing size raises score.
+        // Endpoints X0 and X3 differ by 15 bits (must NOT merge into one cluster).
+        let x0 = make_fp(0b0000_0000_0000_0000, 0, 1000);
+        let x1 = make_fp(0b0000_0000_0001_1111, 0, 5000);
+        let x2 = make_fp(0b0000_0011_1111_1111, 0, 10_000);
+        let x3 = make_fp(0b0111_1111_1111_1111, 0, 20_000);
+        let items = vec![
+            (PathBuf::from("0.jpg"), x0),
+            (PathBuf::from("1.jpg"), x1),
+            (PathBuf::from("2.jpg"), x2),
+            (PathBuf::from("3.jpg"), x3),
+        ];
+        let groups = duplicate_groups(&items, DuplicateSensitivity::Strict);
+        assert!(
+            groups.iter().all(|g| g.items.len() < 4),
+            "drift chain collapsed all 4 items into one group: {groups:?}"
+        );
     }
 }

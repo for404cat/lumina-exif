@@ -264,6 +264,22 @@ impl BatchEditDraft {
 
     /// 从单张已读取的 `EditFields` 提取非空参数填充批量草稿（类似 Photo Mechanic 样板提取）。
     pub fn load_template_from(&mut self, fields: &crate::exif_io::EditFields) -> usize {
+        self.apply_artist = false;
+        self.apply_copyright = false;
+        self.apply_description = false;
+        self.apply_software = false;
+        self.apply_user_comment = false;
+        self.apply_make = false;
+        self.apply_model = false;
+        self.apply_lens_make = false;
+        self.apply_lens_model = false;
+        self.apply_focal_length = false;
+        self.apply_focal_length_35mm = false;
+        self.apply_date_time = false;
+        self.apply_time_shift = false;
+        self.apply_gps = false;
+        self.clear_gps = false;
+        self.strip_all_privacy = false;
         let mut loaded = 0usize;
         if !fields.artist.trim().is_empty() {
             self.apply_artist = true;
@@ -413,6 +429,7 @@ pub struct FolderTab {
     pub batch_summary: Option<BatchSelectionSummary>,
     pub browse_columns: usize,
     pub batch_draft: BatchEditDraft,
+    pub info_map: MapViewState,
     pub edit_map: MapViewState,
     pub batch_map: MapViewState,
     pub stats_map: MapViewState,
@@ -506,6 +523,10 @@ impl FolderTab {
             batch_summary: None,
             browse_columns: 2,
             batch_draft: BatchEditDraft::default(),
+            info_map: MapViewState {
+                zoom: 13.0,
+                ..Default::default()
+            },
             edit_map: MapViewState::default(),
             batch_map: MapViewState::default(),
             stats_map: MapViewState::default(),
@@ -748,7 +769,10 @@ impl FolderTab {
         for &idx in &self.filtered {
             self.selected_set.insert(self.entries[idx].path.clone());
         }
-        if self
+        if self.filtered.is_empty() {
+            self.selected = None;
+            self.selection_anchor = None;
+        } else if self
             .selected
             .as_ref()
             .is_none_or(|p| !self.selected_set.contains(p))
@@ -811,26 +835,58 @@ impl FolderTab {
             self.details_request = None;
         }
         self.entry_index_dirty = true;
+        self.filtered.clear();
+        self.last_filter_refresh = Instant::now() - SCAN_FILTER_INTERVAL;
         self.filter_dirty = true;
         self.favorites_dirty = true;
         self.folder_groups_dirty = true;
         self.stats_dirty = true;
         self.mark_selection_dirty();
+        let compare_snapshot = self.duplicate_compare.as_ref().and_then(|cmp| {
+            let group = self.vision_report.as_ref()?.groups.get(cmp.group_index)?;
+            let base_path = group.items.get(cmp.base_index).map(|i| i.path.clone());
+            let cand_path = group.items.get(cmp.candidate_index).map(|i| i.path.clone());
+            let members: HashSet<PathBuf> = group.items.iter().map(|i| i.path.clone()).collect();
+            Some((cmp.clone(), base_path, cand_path, members))
+        });
         if let Some(report) = &self.vision_report {
             self.vision_report = Some(report.without_paths(removed));
         }
         self.duplicate_focused = None;
-        // 如果正在对比且原组依然有 >= 2 张图则保持对比页并修正索引，否则退回列表
-        if let Some(mut cmp) = self.duplicate_compare.take() {
-            if let Some(report) = &self.vision_report
-                && let Some(group) = report.groups.get(cmp.group_index)
-                && group.items.len() >= 2
-            {
-                cmp.base_index = cmp.base_index.min(group.items.len() - 1);
-                cmp.candidate_index = cmp.candidate_index.min(group.items.len() - 1);
-                if cmp.candidate_index == cmp.base_index {
-                    cmp.candidate_index = if cmp.base_index == 0 { 1 } else { 0 };
-                }
+        self.duplicate_compare = None;
+        // 按文件路径重新定位对比组与基准/候选索引，避免前序组被删后索引错位
+        if let Some((mut cmp, old_base, old_cand, old_members)) = compare_snapshot
+            && let Some(report) = &self.vision_report
+        {
+            let target_group = report
+                .groups
+                .iter()
+                .position(|g| {
+                    g.items.len() >= 2
+                        && old_base
+                            .as_ref()
+                            .is_some_and(|bp| g.items.iter().any(|i| &i.path == bp))
+                })
+                .or_else(|| {
+                    report.groups.iter().position(|g| {
+                        g.items.len() >= 2 && g.items.iter().any(|i| old_members.contains(&i.path))
+                    })
+                });
+            if let Some(new_group_idx) = target_group {
+                let group = &report.groups[new_group_idx];
+                let new_base = old_base
+                    .as_ref()
+                    .and_then(|bp| group.items.iter().position(|i| &i.path == bp))
+                    .unwrap_or(0);
+                let new_cand = old_cand
+                    .as_ref()
+                    .and_then(|cp| group.items.iter().position(|i| &i.path == cp))
+                    .filter(|&idx| idx != new_base)
+                    .or_else(|| (0..group.items.len()).find(|&idx| idx != new_base))
+                    .unwrap_or(0);
+                cmp.group_index = new_group_idx;
+                cmp.base_index = new_base;
+                cmp.candidate_index = new_cand;
                 self.duplicate_compare = Some(cmp);
             }
         }
@@ -1025,5 +1081,214 @@ mod tests {
         assert!(DateScopeFilter::Month(6).matches(&img_2024));
         assert!(!DateScopeFilter::Month(6).matches(&img_2025));
         assert!(DateScopeFilter::Month(1).matches(&img_2025));
+    }
+
+    #[test]
+    fn load_template_clears_stale_apply_flags() {
+        let mut draft = BatchEditDraft {
+            apply_artist: true,
+            artist: "Old".to_string(),
+            apply_software: true,
+            software: "OldApp".to_string(),
+            clear_gps: true,
+            strip_all_privacy: true,
+            apply_time_shift: true,
+            shift_hours: 2,
+            ..Default::default()
+        };
+        let src = EditFields {
+            make: "NIKON".to_string(),
+            ..Default::default()
+        };
+        let count = draft.load_template_from(&src);
+        assert_eq!(count, 1);
+        assert!(draft.apply_make && draft.make == "NIKON");
+        assert!(!draft.apply_artist);
+        assert!(!draft.apply_software);
+        assert!(!draft.clear_gps);
+        assert!(!draft.strip_all_privacy);
+        assert!(!draft.apply_time_shift);
+    }
+
+    #[test]
+    fn remove_paths_clears_filtered_and_remaps_duplicate_compare_by_path() {
+        use crate::vision::{DuplicateGroup, DuplicateSensitivity};
+
+        let make_entry = |name: &str| MediaEntry {
+            path: PathBuf::from(format!("D:/p/{name}")),
+            name: name.to_string(),
+            ext: "jpg".to_string(),
+            kind: crate::model::MediaKind::Image,
+            size: 100,
+            modified: None,
+            image: None,
+            video: None,
+            read_error: None,
+        };
+        let make_item = |name: &str| crate::vision::DuplicateItem {
+            path: PathBuf::from(format!("D:/p/{name}")),
+            file_size: 100,
+            width: 1000,
+            height: 800,
+            sharpness: 0.5,
+            exposure: 0.5,
+            contrast: 0.5,
+            preference_score: 0.5,
+            similarity: 100,
+            exact_match: true,
+        };
+
+        let make_fp =
+            |hash_byte: u8, phash: u64, dhash_h: u64, rgb: [u8; 3]| crate::vision::Fingerprint {
+                size: 100,
+                modified_ns: 0,
+                content_hash: Some([hash_byte; 32]),
+                features: crate::vision::VisualFeatures {
+                    phash,
+                    dhash_h,
+                    dhash_v: dhash_h,
+                    width: 1000,
+                    height: 800,
+                    aspect: 1.25,
+                    color_grid: vec![rgb[0]; 48],
+                    avg_rgb: rgb,
+                    sharpness: 0.5,
+                    brightness: 0.5,
+                    contrast: 0.2,
+                    clipped: 0.0,
+                    highlight_clip: 0.0,
+                    shadow_clip: 0.0,
+                    quality: 0.6,
+                },
+            };
+        let fingerprints = Arc::new(vec![
+            (
+                PathBuf::from("D:/p/a1.jpg"),
+                make_fp(
+                    1,
+                    0x0000_0000_0000_0000,
+                    0x0000_0000_0000_0000,
+                    [10, 10, 10],
+                ),
+            ),
+            (
+                PathBuf::from("D:/p/a2.jpg"),
+                make_fp(
+                    1,
+                    0x0000_0000_0000_0000,
+                    0x0000_0000_0000_0000,
+                    [10, 10, 10],
+                ),
+            ),
+            (
+                PathBuf::from("D:/p/b1.jpg"),
+                make_fp(
+                    2,
+                    0xFFFF_FFFF_0000_0000,
+                    0x0000_FFFF_FFFF_0000,
+                    [200, 200, 200],
+                ),
+            ),
+            (
+                PathBuf::from("D:/p/b2.jpg"),
+                make_fp(
+                    2,
+                    0xFFFF_FFFF_0000_0000,
+                    0x0000_FFFF_FFFF_0000,
+                    [200, 200, 200],
+                ),
+            ),
+            (
+                PathBuf::from("D:/p/b3.jpg"),
+                make_fp(
+                    2,
+                    0xFFFF_FFFF_0000_0000,
+                    0x0000_FFFF_FFFF_0000,
+                    [200, 200, 200],
+                ),
+            ),
+        ]);
+
+        let mut tab = FolderTab::new(1, PathBuf::from("D:/p"), PathBuf::from("D:/p"));
+        tab.entries = vec![
+            make_entry("a1.jpg"),
+            make_entry("a2.jpg"),
+            make_entry("b1.jpg"),
+            make_entry("b2.jpg"),
+            make_entry("b3.jpg"),
+        ];
+        tab.filtered = vec![0, 1, 2, 3, 4];
+        tab.vision_report = Some(VisionReport {
+            groups: vec![
+                DuplicateGroup {
+                    kind: DuplicateKind::Exact,
+                    items: vec![make_item("a1.jpg"), make_item("a2.jpg")],
+                    paths: vec![PathBuf::from("D:/p/a1.jpg"), PathBuf::from("D:/p/a2.jpg")],
+                    preferred: PathBuf::from("D:/p/a1.jpg"),
+                    preferred_reason: String::new(),
+                    similarity: 100,
+                    min_similarity: 100,
+                    reclaimable_bytes: 100,
+                },
+                DuplicateGroup {
+                    kind: DuplicateKind::Exact,
+                    items: vec![
+                        make_item("b1.jpg"),
+                        make_item("b2.jpg"),
+                        make_item("b3.jpg"),
+                    ],
+                    paths: vec![
+                        PathBuf::from("D:/p/b1.jpg"),
+                        PathBuf::from("D:/p/b2.jpg"),
+                        PathBuf::from("D:/p/b3.jpg"),
+                    ],
+                    preferred: PathBuf::from("D:/p/b1.jpg"),
+                    preferred_reason: String::new(),
+                    similarity: 100,
+                    min_similarity: 100,
+                    reclaimable_bytes: 200,
+                },
+            ],
+            preferred: HashSet::new().into(),
+            sensitivity: DuplicateSensitivity::Balanced,
+            analyzed: 5,
+            failed: 0,
+            total: 5,
+            reclaimable_bytes: 300,
+            exact_group_count: 2,
+            fingerprints,
+        });
+        tab.duplicate_compare = Some(DuplicateCompare {
+            group_index: 1,
+            base_index: 0,
+            candidate_index: 2,
+            zoom: 1.0,
+            pan: eframe::egui::Vec2::ZERO,
+            transition_seq: 1,
+        });
+
+        // 删除第一组一张（使第一组解散）以及第二组中间项 b2.jpg
+        let removed: HashSet<PathBuf> =
+            [PathBuf::from("D:/p/a1.jpg"), PathBuf::from("D:/p/b2.jpg")]
+                .into_iter()
+                .collect();
+        tab.remove_paths(&removed);
+
+        assert!(
+            tab.filtered.is_empty(),
+            "filtered must be cleared immediately"
+        );
+        let cmp = tab
+            .duplicate_compare
+            .as_ref()
+            .expect("group B still has 2 surviving items");
+        assert_eq!(cmp.group_index, 0);
+        assert_eq!(cmp.base_index, 0);
+        assert_eq!(cmp.candidate_index, 1);
+
+        // 再删掉 b3.jpg 后，第二组仅剩 1 张，对比状态应退出
+        let removed2: HashSet<PathBuf> = [PathBuf::from("D:/p/b3.jpg")].into_iter().collect();
+        tab.remove_paths(&removed2);
+        assert!(tab.duplicate_compare.is_none());
     }
 }

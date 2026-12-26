@@ -674,12 +674,20 @@ fn bar_row(
         Pos2::new(rect.left() + 4.0, rect.top()),
         Pos2::new(rect.left() + label_width, rect.bottom()),
     );
-    ui.painter().with_clip_rect(label_clip).text(
-        Pos2::new(rect.left() + 4.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        label_font,
-        if response.hovered() { p.text } else { p.muted },
+    let label_color = if response.hovered() { p.text } else { p.muted };
+    let mut job = egui::text::LayoutJob::single_section(
+        label.to_string(),
+        egui::TextFormat::simple(label_font, label_color),
+    );
+    job.wrap.max_width = (label_width - 8.0).max(16.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+    ui.painter().with_clip_rect(label_clip).galley(
+        Pos2::new(rect.left() + 4.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        label_color,
     );
     ui.painter().text(
         Pos2::new(rect.right() - 4.0, rect.center().y),
@@ -750,12 +758,17 @@ pub fn vertical_bars(
             Pos2::new(slot_left, chart.top() - 14.0),
             Pos2::new(slot_left + slot_width, rect.bottom()),
         );
+        let interactive = value > 0;
         let resp = ui.interact(
             hit_rect,
             ui.make_persistent_id(("vbar", index, label)),
-            Sense::click(),
+            if interactive {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
         );
-        let hovered = resp.hovered();
+        let hovered = interactive && resp.hovered();
         if hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -811,9 +824,9 @@ pub fn vertical_bars(
             );
         }
 
-        if resp.double_clicked() {
+        if interactive && resp.double_clicked() {
             out.double_clicked = Some(index);
-        } else if resp.clicked() {
+        } else if interactive && resp.clicked() {
             out.clicked = Some((index, anchor_rect));
         }
         out.rects.push(anchor_rect);

@@ -15,6 +15,10 @@ use crate::i18n;
 use crate::settings::ThemeMode;
 use crate::widgets;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TILE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 const TILE_SIZE: f64 = 256.0;
 const MIN_ZOOM: f64 = 2.0;
 const MAX_ZOOM: f64 = 18.0;
@@ -243,23 +247,46 @@ impl MapViewState {
             self.zoom = 11.0;
             return;
         }
-        // 在 zoom=0 基准世界坐标 [0, TILE_SIZE] 下求包围盒，精确处理纬度麦卡托非线性拉伸
+        // 在 zoom=0 基准世界坐标 [0, TILE_SIZE] 下求包围盒；经度对比常规跨度与跨 ±180° 跨度取更窄者
         let (mut min_x, mut max_x) = (f64::MAX, f64::MIN);
+        let (mut min_xw, mut max_xw) = (f64::MAX, f64::MIN);
         let (mut min_y, mut max_y) = (f64::MAX, f64::MIN);
         for &(lat, lon) in points {
+            if !lat.is_finite() || !lon.is_finite() {
+                continue;
+            }
             let (wx, wy) = lat_lon_to_world(lat, lon, 0.0);
             min_x = min_x.min(wx);
             max_x = max_x.max(wx);
+            let shifted_x = if wx < TILE_SIZE * 0.5 {
+                wx + TILE_SIZE
+            } else {
+                wx
+            };
+            min_xw = min_xw.min(shifted_x);
+            max_xw = max_xw.max(shifted_x);
             min_y = min_y.min(wy);
             max_y = max_y.max(wy);
         }
-        let cx = (min_x + max_x) * 0.5;
+        if min_y > max_y {
+            return;
+        }
+        let normal_span = max_x - min_x;
+        let wrapped_span = max_xw - min_xw;
+        let (cx, span_x) = if wrapped_span < normal_span {
+            let mut c = (min_xw + max_xw) * 0.5;
+            if c >= TILE_SIZE {
+                c -= TILE_SIZE;
+            }
+            (c, wrapped_span.max(1e-6))
+        } else {
+            ((min_x + max_x) * 0.5, normal_span.max(1e-6))
+        };
         let cy = (min_y + max_y) * 0.5;
         let (clat, clon) = world_to_lat_lon(cx, cy, 0.0);
         self.center_lat = clat;
         self.center_lon = clon;
 
-        let span_x = (max_x - min_x).max(1e-6);
         let span_y = (max_y - min_y).max(1e-6);
         // 上下留出 HUD 工具条与气泡的呼吸空间
         let usable_w = (viewport_w as f64 * 0.68).max(120.0);
@@ -283,6 +310,11 @@ pub struct MapPickerModal {
     pub opened_at_seq: u64,
 }
 
+struct GeoResult {
+    seq: u64,
+    hits: Result<Vec<GeoHit>, String>,
+}
+
 /// 异步在线开源地图瓦片 + Nominatim 地理编码服务。
 pub struct MapService {
     cache_root: Arc<Mutex<PathBuf>>,
@@ -293,9 +325,12 @@ pub struct MapService {
     pending: HashSet<TileKey>,
     failed: HashMap<TileKey, Instant>,
     ready: VecDeque<(TileKey, ColorImage)>,
+    ready_keys: HashSet<TileKey>,
     pub last_network_error: Option<String>,
-    geocode_tx: Sender<Result<Vec<GeoHit>, String>>,
-    geocode_rx: Receiver<Result<Vec<GeoHit>, String>>,
+    geocode_tx: Sender<GeoResult>,
+    geocode_rx: Receiver<GeoResult>,
+    search_seq: u64,
+    search_last_at: Option<Instant>,
 }
 
 impl MapService {
@@ -324,9 +359,12 @@ impl MapService {
             pending: HashSet::new(),
             failed: HashMap::new(),
             ready: VecDeque::new(),
+            ready_keys: HashSet::new(),
             last_network_error: None,
             geocode_tx,
             geocode_rx,
+            search_seq: 0,
+            search_last_at: None,
         }
     }
 
@@ -334,6 +372,22 @@ impl MapService {
         if let Ok(mut guard) = self.cache_root.lock() {
             *guard = cache_root;
         }
+    }
+
+    pub fn clear_cache(&mut self) {
+        self.textures.clear();
+        self.lru.clear();
+        self.pending.clear();
+        self.failed.clear();
+        self.ready.clear();
+        self.ready_keys.clear();
+        if let Ok(root) = self.cache_root.lock() {
+            let _ = fs::remove_dir_all(root.join("map_tiles"));
+        }
+    }
+
+    pub fn cancel_search(&mut self) {
+        self.search_seq = self.search_seq.wrapping_add(1);
     }
 
     pub fn has_inflight(&self) -> bool {
@@ -347,9 +401,18 @@ impl MapService {
                 Ok(img) => {
                     self.failed.remove(&msg.key);
                     self.last_network_error = None;
-                    self.ready.push_back((msg.key, img));
+                    if self.ready_keys.insert(msg.key) {
+                        self.ready.push_back((msg.key, img));
+                    }
                 }
                 Err(err) => {
+                    if self.failed.len() >= 2048 {
+                        self.failed
+                            .retain(|_, at| at.elapsed() < Duration::from_secs(25));
+                        if self.failed.len() >= 2048 {
+                            self.failed.clear();
+                        }
+                    }
                     self.failed.insert(msg.key, Instant::now());
                     self.last_network_error = Some(err);
                 }
@@ -360,6 +423,7 @@ impl MapService {
         while uploaded < MAX_TILE_UPLOADS_PER_FRAME
             && let Some((key, img)) = self.ready.pop_front()
         {
+            self.ready_keys.remove(&key);
             let name = format!("map-{:?}-{}-{}-{}", key.style, key.z, key.x, key.y);
             let handle = ctx.load_texture(name, img, TextureOptions::LINEAR);
             self.textures.insert(key, handle);
@@ -372,7 +436,9 @@ impl MapService {
 
         let mut geo_out = None;
         while let Ok(res) = self.geocode_rx.try_recv() {
-            geo_out = Some(res);
+            if res.seq == self.search_seq {
+                geo_out = Some(res.hits);
+            }
         }
         if geo_out.is_some() {
             ctx.request_repaint();
@@ -381,17 +447,28 @@ impl MapService {
     }
 
     pub fn start_search(&mut self, query: String) {
+        if let Some(last) = self.search_last_at
+            && last.elapsed() < Duration::from_millis(1000)
+        {
+            return;
+        }
+        self.search_last_at = Some(Instant::now());
+        self.search_seq = self.search_seq.wrapping_add(1);
+        let seq = self.search_seq;
         let tx = self.geocode_tx.clone();
         let _ = std::thread::Builder::new()
             .name("exif-map-geocode".to_string())
             .spawn(move || {
-                let res = geocode_nominatim(&query);
-                let _ = tx.send(res);
+                let hits = geocode_nominatim(&query);
+                let _ = tx.send(GeoResult { seq, hits });
             });
     }
 
     fn request_tile(&mut self, key: TileKey) {
-        if self.textures.contains_key(&key) || self.pending.contains(&key) {
+        if self.textures.contains_key(&key)
+            || self.pending.contains(&key)
+            || self.ready_keys.contains(&key)
+        {
             return;
         }
         if let Some(failed_at) = self.failed.get(&key)
@@ -565,15 +642,16 @@ fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
 
         let mut status: u32 = 0;
         let mut status_len = std::mem::size_of::<u32>() as u32;
-        let _ = WinHttpQueryHeaders(
+        WinHttpQueryHeaders(
             request,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             PCWSTR::null(),
             Some((&mut status as *mut u32).cast()),
             &mut status_len,
             std::ptr::null_mut(),
-        );
-        if status != 0 && !(200..300).contains(&status) {
+        )
+        .map_err(|e| format!("读取 HTTP 状态码失败：{e}"))?;
+        if !(200..300).contains(&status) {
             return Err(format!("服务器返回 HTTP {status}"));
         }
 
@@ -606,7 +684,18 @@ fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
 fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
     let _ = parse_https_url(url)?;
     let output = std::process::Command::new("curl")
-        .args(["-fsSL", "--max-time", "9", "-A", USER_AGENT, url])
+        .args([
+            "-fsSL",
+            "--max-time",
+            "9",
+            "--max-redirs",
+            "3",
+            "--max-filesize",
+            "4194304",
+            "-A",
+            USER_AGENT,
+            url,
+        ])
         .output()
         .map_err(|e| format!("调用 curl 失败：{e}"))?;
     if !output.status.success() {
@@ -636,9 +725,14 @@ fn fetch_and_decode_tile(cache_root: &Path, key: TileKey) -> Result<ColorImage, 
         if let Some(parent) = disk_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let tmp = disk_path.with_extension("png.tmp");
+        let seq = TILE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = disk_path.with_extension(format!("png.tmp-{}-{seq}", std::process::id()));
         if fs::write(&tmp, &data).is_ok() {
-            let _ = fs::rename(&tmp, &disk_path);
+            if fs::rename(&tmp, &disk_path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp);
         }
         data
     };
@@ -830,6 +924,55 @@ pub struct MapCanvasOutcome {
     pub open_fullscreen: bool,
 }
 
+/// 防硬控滚轮守卫：内嵌地图默认放行外层页面滚动；点击/拖拽地图或静止停留 1.5s 后才解锁滚轮缩放，移出自动释放。
+fn update_map_wheel_guard(
+    ctx: &egui::Context,
+    rect: Rect,
+    response: &egui::Response,
+    state: &mut MapViewState,
+) -> bool {
+    const EMBEDDED_WHEEL_DWELL_SECS: f64 = 1.5;
+    let pointer_in_map = ctx
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|pos| rect.contains(pos));
+    let now = ctx.input(|i| i.time);
+    if !pointer_in_map {
+        state.wheel_armed = false;
+        state.hover_entered_at = None;
+    } else if response.clicked()
+        || response.dragged_by(PointerButton::Primary)
+        || ctx.input(|i| i.pointer.primary_pressed())
+    {
+        state.wheel_armed = true;
+    } else if !state.wheel_armed {
+        let scrolling_now = ctx.input(|i| {
+            i.raw
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+        });
+        if scrolling_now {
+            // 路过滚动时重置停留计时，防止滚过地图时突然锁死
+            state.hover_entered_at = Some(now);
+        } else {
+            let entered = *state.hover_entered_at.get_or_insert(now);
+            if now - entered >= EMBEDDED_WHEEL_DWELL_SECS {
+                state.wheel_armed = true;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+        }
+    }
+    state.wheel_armed
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapCanvasMode {
+    InlineEdit,
+    ModalPicker,
+    ReadOnlyInline,
+}
+
 /// 渲染交互式开源地图画布（可用于表单内嵌预览，也可用于全屏选点弹窗）。
 pub fn render_map_canvas(
     ui: &mut Ui,
@@ -838,6 +981,38 @@ pub fn render_map_canvas(
     height: f32,
     show_expand_btn: bool,
 ) -> MapCanvasOutcome {
+    let mode = if show_expand_btn {
+        MapCanvasMode::InlineEdit
+    } else {
+        MapCanvasMode::ModalPicker
+    };
+    render_map_canvas_inner(ui, service, state, height, mode)
+}
+
+/// 渲染只读内嵌位置预览地图（不可落点修改坐标，保留 1.5s 停留 / 点击解锁滚轮守卫、拖拽与样式切换）。
+pub fn render_readonly_map(
+    ui: &mut Ui,
+    service: &mut MapService,
+    state: &mut MapViewState,
+    height: f32,
+) {
+    let _ = render_map_canvas_inner(ui, service, state, height, MapCanvasMode::ReadOnlyInline);
+}
+
+fn render_map_canvas_inner(
+    ui: &mut Ui,
+    service: &mut MapService,
+    state: &mut MapViewState,
+    height: f32,
+    mode: MapCanvasMode,
+) -> MapCanvasOutcome {
+    let show_expand_btn = mode == MapCanvasMode::InlineEdit;
+    let guard_wheel = matches!(
+        mode,
+        MapCanvasMode::InlineEdit | MapCanvasMode::ReadOnlyInline
+    );
+    let allow_pick = mode != MapCanvasMode::ReadOnlyInline;
+
     let p = widgets::palette(ui);
     let width = ui.available_width().max(200.0);
     let (rect, response) =
@@ -848,8 +1023,13 @@ pub fn render_map_canvas(
     let mut zoom_delta_btn: f64 = 0.0;
     let mut recenter_marker = false;
 
-    // 1. 滚轮以指针为中心缩放，并消费滚轮事件彻底阻止滚动穿透（Scroll Chaining）到外层 ScrollArea
-    if response.hovered() {
+    // 1. 内嵌地图启用 1.5s 停留 / 点击解锁守卫；全屏大地图弹窗立即可缩放
+    let wheel_armed = if guard_wheel {
+        update_map_wheel_guard(ui.ctx(), rect, &response, state)
+    } else {
+        true
+    };
+    if response.hovered() && wheel_armed {
         let scroll_y = ui.ctx().input_mut(|i| {
             let y = i.smooth_scroll_delta.y;
             if i.smooth_scroll_delta != Vec2::ZERO {
@@ -888,7 +1068,11 @@ pub fn render_map_canvas(
         }
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     } else if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        ui.ctx().set_cursor_icon(if allow_pick {
+            egui::CursorIcon::Crosshair
+        } else {
+            egui::CursorIcon::Grab
+        });
     }
 
     // 3. 底图背景 + 暗格网 + 开源瓦片绘制
@@ -963,9 +1147,11 @@ pub fn render_map_canvas(
 
     // 4. 坐标选点标记（双瞳风图钉：冰蓝柔光环 + 暖珀高光点 + 极细准星）
     if let Some((mlat, mlon)) = state.marker {
+        let world_w = TILE_SIZE * 2.0_f64.powf(state.zoom);
         let (mwx, mwy) = lat_lon_to_world(mlat, mlon, state.zoom);
         let (cwx, cwy) = lat_lon_to_world(state.center_lat, state.center_lon, state.zoom);
-        let sx = rect.center().x + (mwx - cwx) as f32;
+        let dx = (mwx - cwx + world_w * 0.5).rem_euclid(world_w) - world_w * 0.5;
+        let sx = rect.center().x + dx as f32;
         let sy = rect.center().y + (mwy - cwy) as f32;
         let pin = Pos2::new(sx, sy);
         if rect.expand(24.0).contains(pin) {
@@ -1173,8 +1359,9 @@ pub fn render_map_canvas(
         state.center_lon = lon;
     }
 
-    // 6. 左键单击落点（排除点击悬浮按钮区）
-    if response.clicked_by(PointerButton::Primary)
+    // 6. 左键单击落点（只读模式与悬浮按钮区跳过）
+    if allow_pick
+        && response.clicked_by(PointerButton::Primary)
         && let Some(pos) = response.interact_pointer_pos()
         && !overlay_rects.iter().any(|r| r.contains(pos))
     {
@@ -1189,7 +1376,22 @@ pub fn render_map_canvas(
 
     // 7. 底部状态提示与开源地图版权归属
     let footer_left = if let Some((lat, lon)) = state.marker {
-        format!("{lat:.6}, {lon:.6}  ·  Z{:.0}", state.zoom)
+        if guard_wheel {
+            let wheel_hint = if wheel_armed {
+                i18n::tr(
+                    "滚轮缩放已启用（移出释放）",
+                    "Scroll zoom active (leave to release)",
+                )
+            } else {
+                i18n::tr(
+                    "点击或停留 1.5s 启用滚轮缩放",
+                    "Click or hover 1.5s to zoom",
+                )
+            };
+            format!("{lat:.6}, {lon:.6}  ·  Z{:.0}  ·  {wheel_hint}", state.zoom)
+        } else {
+            format!("{lat:.6}, {lon:.6}  ·  Z{:.0}", state.zoom)
+        }
     } else if missing_tiles > 0 && service.has_inflight() {
         i18n::tr(
             "正在加载在线开源瓦片…  点击地图任意位置落点",
@@ -1205,6 +1407,20 @@ pub fn render_map_canvas(
             ),
             widgets::truncate(err, 28)
         )
+    } else if guard_wheel {
+        if wheel_armed {
+            i18n::tr(
+                "左键点击选点 · 拖拽平移 · 滚轮缩放已启用（移出释放）",
+                "Click to pick · Drag to pan · Scroll zoom active (leave to release)",
+            )
+            .to_string()
+        } else {
+            i18n::tr(
+                "左键点击选点 · 拖拽平移 · 点击或停留 1.5s 启用滚轮缩放",
+                "Click to pick · Drag to pan · Click or hover 1.5s to zoom",
+            )
+            .to_string()
+        }
     } else {
         i18n::tr(
             "左键点击选点 · 拖拽平移 · 滚轮缩放",
@@ -1239,11 +1455,18 @@ pub fn render_map_canvas(
         widgets::color_soft(hud_fg, 155),
     );
 
-    // 外框柔和描边
+    // 外框柔和描边（内嵌地图解锁滚轮后亮冰蓝边框提示）
     painter.rect_stroke(
         rect,
         CornerRadius::same(10),
-        Stroke::new(1.0, p.border_strong),
+        Stroke::new(
+            if guard_wheel && wheel_armed { 1.2 } else { 1.0 },
+            if guard_wheel && wheel_armed {
+                p.ice
+            } else {
+                p.border_strong
+            },
+        ),
         StrokeKind::Inside,
     );
 
@@ -1272,41 +1495,8 @@ pub fn render_footprint_map(
     let mut fit_all_clicked = false;
 
     // 1. 防硬控滚轮守卫：默认放行外层统计页滚动；点击地图或静止停留 1.5s 后才解锁滚轮缩放，移出自动释放
-    const FOOTPRINT_WHEEL_DWELL_SECS: f64 = 1.5;
-    let pointer_in_map = ui
-        .ctx()
-        .input(|i| i.pointer.hover_pos())
-        .is_some_and(|pos| rect.contains(pos));
-    let now = ui.ctx().input(|i| i.time);
-    if !pointer_in_map {
-        state.wheel_armed = false;
-        state.hover_entered_at = None;
-    } else if response.clicked()
-        || response.dragged_by(PointerButton::Primary)
-        || ui.ctx().input(|i| i.pointer.primary_pressed())
-    {
-        state.wheel_armed = true;
-    } else if !state.wheel_armed {
-        let scrolling_now = ui.ctx().input(|i| {
-            i.raw
-                .events
-                .iter()
-                .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
-        });
-        if scrolling_now {
-            // 路过滚动时重置停留计时，防止滚过地图时突然锁死
-            state.hover_entered_at = Some(now);
-        } else {
-            let entered = *state.hover_entered_at.get_or_insert(now);
-            if now - entered >= FOOTPRINT_WHEEL_DWELL_SECS {
-                state.wheel_armed = true;
-            } else {
-                ui.ctx().request_repaint_after(Duration::from_millis(120));
-            }
-        }
-    }
-
-    if response.hovered() && state.wheel_armed {
+    let wheel_armed = update_map_wheel_guard(ui.ctx(), rect, &response, state);
+    if response.hovered() && wheel_armed {
         let scroll_y = ui.ctx().input_mut(|i| {
             let y = i.smooth_scroll_delta.y;
             if i.smooth_scroll_delta != Vec2::ZERO {
@@ -1420,9 +1610,11 @@ pub fn render_footprint_map(
     let pointer = response.hover_pos();
     let mut hovered_cluster: Option<(usize, Pos2)> = None;
     let mut screen_pts: Vec<(usize, Pos2, f32)> = Vec::with_capacity(clusters.len());
+    let world_w = TILE_SIZE * 2.0_f64.powf(state.zoom);
     for (idx, cluster) in clusters.iter().enumerate() {
         let (mwx, mwy) = lat_lon_to_world(cluster.lat, cluster.lon, state.zoom);
-        let sx = rect.center().x + (mwx - cwx) as f32;
+        let dx = (mwx - cwx + world_w * 0.5).rem_euclid(world_w) - world_w * 0.5;
+        let sx = rect.center().x + dx as f32;
         let sy = rect.center().y + (mwy - cwy) as f32;
         let pos = Pos2::new(sx, sy);
         let radius = (8.5 + (cluster.count as f32).ln_1p() * 3.0).clamp(8.5, 16.5);
@@ -2170,6 +2362,286 @@ mod tests {
     }
 
     #[test]
+    fn inline_map_canvas_guards_scroll_until_clicked_or_hovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = MapService::new(dir.path().to_path_buf());
+        let mut state = MapViewState {
+            center_lat: 31.2304,
+            center_lon: 121.4737,
+            zoom: 10.0,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut map_center = Pos2::ZERO;
+
+        let run_frame = |mut raw: egui::RawInput,
+                         svc: &mut MapService,
+                         st: &mut MapViewState,
+                         center: &mut Pos2|
+         -> f32 {
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0)));
+            let mut offset_y = 0.0;
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let sa = egui::ScrollArea::vertical()
+                        .id_salt("inline-map-scroll-guard-test")
+                        .show(ui, |ui| {
+                            let start = ui.cursor().min;
+                            render_map_canvas(ui, svc, st, 220.0, true);
+                            *center = Pos2::new(start.x + 120.0, start.y + 110.0);
+                            ui.add_space(1200.0);
+                        });
+                    offset_y = sa.state.clamped_offset().y;
+                });
+            });
+            out.textures_delta.clear();
+            offset_y
+        };
+
+        // 1. 布局帧
+        run_frame(
+            egui::RawInput {
+                time: Some(0.0),
+                ..Default::default()
+            },
+            &mut service,
+            &mut state,
+            &mut map_center,
+        );
+
+        // 2. 刚移入立刻滚轮 -> 放行外层页面滚动，不改 zoom
+        let mut r1 = egui::RawInput {
+            time: Some(0.1),
+            ..Default::default()
+        };
+        r1.events.push(egui::Event::PointerMoved(map_center));
+        r1.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -80.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        let offset_unarmed = run_frame(r1, &mut service, &mut state, &mut map_center);
+        assert!(!state.wheel_armed, "内嵌地图刚移入并滚动时不应锁住滚轮");
+        assert!(
+            (state.zoom - 10.0).abs() < 1e-4,
+            "未解锁时内嵌地图 zoom 不应改变，实际={}",
+            state.zoom
+        );
+        assert!(
+            offset_unarmed > 0.0,
+            "未解锁时滚轮应放行外层 ScrollArea，实际 offset_y={offset_unarmed}"
+        );
+
+        // 3. 静止悬停超过 1.5s -> 解锁滚轮缩放
+        let mut r2a = egui::RawInput {
+            time: Some(0.25),
+            ..Default::default()
+        };
+        r2a.events.push(egui::Event::PointerMoved(map_center));
+        run_frame(r2a, &mut service, &mut state, &mut map_center);
+
+        let mut r2b = egui::RawInput {
+            time: Some(1.9),
+            ..Default::default()
+        };
+        r2b.events.push(egui::Event::PointerMoved(map_center));
+        let offset_before = run_frame(r2b, &mut service, &mut state, &mut map_center);
+        assert!(state.wheel_armed, "静止停留超过 1.5s 后应解锁内嵌地图滚轮");
+
+        // 解锁后滚轮应缩放地图且不再带动外层 ScrollArea
+        let mut r2c = egui::RawInput {
+            time: Some(1.95),
+            ..Default::default()
+        };
+        r2c.events.push(egui::Event::PointerMoved(map_center));
+        r2c.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -60.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        let offset_armed = run_frame(r2c, &mut service, &mut state, &mut map_center);
+        assert!(
+            state.zoom < 10.0,
+            "解锁后滚轮应缩小内嵌地图，实际 zoom={}",
+            state.zoom
+        );
+        assert!(
+            (offset_armed - offset_before).abs() < 0.01,
+            "解锁后外层 ScrollArea 不应被滚轮带动，before={offset_before}, after={offset_armed}"
+        );
+
+        // 4. 移出地图 -> 自动释放滚轮
+        let mut r3 = egui::RawInput {
+            time: Some(2.1),
+            ..Default::default()
+        };
+        r3.events
+            .push(egui::Event::PointerMoved(Pos2::new(10.0, 480.0)));
+        run_frame(r3, &mut service, &mut state, &mut map_center);
+        assert!(!state.wheel_armed, "指针移出内嵌地图后应自动释放滚轮");
+
+        // 5. 点击地图 -> 立即解锁
+        let mut r4 = egui::RawInput {
+            time: Some(2.2),
+            ..Default::default()
+        };
+        r4.events.push(egui::Event::PointerMoved(map_center));
+        r4.events.push(egui::Event::PointerButton {
+            pos: map_center,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        r4.events.push(egui::Event::PointerButton {
+            pos: map_center,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(r4, &mut service, &mut state, &mut map_center);
+        assert!(state.wheel_armed, "点击内嵌地图后应立即解锁滚轮");
+    }
+
+    #[test]
+    fn readonly_map_guards_scroll_and_ignores_pick_clicks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = MapService::new(dir.path().to_path_buf());
+        let orig_marker = (31.2304, 121.4737);
+        let mut state = MapViewState {
+            center_lat: orig_marker.0,
+            center_lon: orig_marker.1,
+            marker: Some(orig_marker),
+            last_synced_marker: Some(orig_marker),
+            zoom: 13.0,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut map_center = Pos2::ZERO;
+
+        let run_frame = |mut raw: egui::RawInput,
+                         svc: &mut MapService,
+                         st: &mut MapViewState,
+                         center: &mut Pos2|
+         -> f32 {
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0)));
+            let mut offset_y = 0.0;
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let sa = egui::ScrollArea::vertical()
+                        .id_salt("readonly-map-scroll-guard-test")
+                        .show(ui, |ui| {
+                            let start = ui.cursor().min;
+                            render_readonly_map(ui, svc, st, 200.0);
+                            *center = Pos2::new(start.x + 120.0, start.y + 100.0);
+                            ui.add_space(1200.0);
+                        });
+                    offset_y = sa.state.clamped_offset().y;
+                });
+            });
+            out.textures_delta.clear();
+            offset_y
+        };
+
+        // 1. 布局帧
+        run_frame(
+            egui::RawInput {
+                time: Some(0.0),
+                ..Default::default()
+            },
+            &mut service,
+            &mut state,
+            &mut map_center,
+        );
+
+        // 2. 刚移入立刻滚轮 -> 放行外层页面滚动，不改 zoom
+        let mut r1 = egui::RawInput {
+            time: Some(0.1),
+            ..Default::default()
+        };
+        r1.events.push(egui::Event::PointerMoved(map_center));
+        r1.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -80.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        let offset_unarmed = run_frame(r1, &mut service, &mut state, &mut map_center);
+        assert!(!state.wheel_armed, "只读地图刚移入并滚动时不应锁住滚轮");
+        assert!((state.zoom - 13.0).abs() < 1e-4);
+        assert!(offset_unarmed > 0.0);
+
+        // 3. 点击偏离中心的点 -> 立即解锁滚轮，但不改写 marker
+        let click_pos = Pos2::new(map_center.x + 48.0, map_center.y - 24.0);
+        let mut r2 = egui::RawInput {
+            time: Some(0.25),
+            ..Default::default()
+        };
+        r2.events.push(egui::Event::PointerMoved(click_pos));
+        r2.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        r2.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        run_frame(r2, &mut service, &mut state, &mut map_center);
+        assert!(state.wheel_armed, "点击只读地图应解锁滚轮");
+        assert_eq!(state.marker, Some(orig_marker), "只读地图点击不应修改坐标");
+
+        // 4. 移出地图 -> 自动释放滚轮
+        let mut r3 = egui::RawInput {
+            time: Some(0.4),
+            ..Default::default()
+        };
+        r3.events
+            .push(egui::Event::PointerMoved(Pos2::new(10.0, 480.0)));
+        run_frame(r3, &mut service, &mut state, &mut map_center);
+        assert!(!state.wheel_armed);
+
+        // 5. 静止悬停超过 1.5s -> 解锁滚轮缩放且不再带动外层 ScrollArea
+        let mut r4a = egui::RawInput {
+            time: Some(0.5),
+            ..Default::default()
+        };
+        r4a.events.push(egui::Event::PointerMoved(map_center));
+        run_frame(r4a, &mut service, &mut state, &mut map_center);
+
+        let mut r4b = egui::RawInput {
+            time: Some(2.15),
+            ..Default::default()
+        };
+        r4b.events.push(egui::Event::PointerMoved(map_center));
+        let offset_before = run_frame(r4b, &mut service, &mut state, &mut map_center);
+        assert!(state.wheel_armed, "只读地图静止停留超过 1.5s 后应解锁滚轮");
+
+        let mut r4c = egui::RawInput {
+            time: Some(2.2),
+            ..Default::default()
+        };
+        r4c.events.push(egui::Event::PointerMoved(map_center));
+        r4c.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -60.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        let offset_armed = run_frame(r4c, &mut service, &mut state, &mut map_center);
+        assert!(state.zoom < 13.0);
+        assert!((offset_armed - offset_before).abs() < 0.01);
+    }
+
+    #[test]
     #[ignore = "需要外网访问开源瓦片与地理编码接口"]
     fn live_winhttp_fetches_tile_and_nominatim() {
         let dir = tempfile::tempdir().unwrap();
@@ -2253,5 +2725,14 @@ mod tests {
         single.fit_points(&[(36.09, 120.41)], 600.0, 276.0);
         assert!((single.center_lat - 36.09).abs() < 1e-4);
         assert!((single.zoom - 11.0).abs() < 1e-4);
+
+        // 跨越国际日期变更线（斐济 178° 与夏威夷 -158°）：中心必须落在太平洋而非非洲
+        let mut pacific = MapViewState::default();
+        pacific.fit_points(&[(18.0, 178.0), (21.0, -158.0)], 600.0, 276.0);
+        assert!(
+            pacific.center_lon > 160.0 || pacific.center_lon < -160.0,
+            "unexpected pacific center_lon={}",
+            pacific.center_lon
+        );
     }
 }

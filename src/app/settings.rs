@@ -74,7 +74,10 @@ impl ExifStudioApp {
         let api_running = self.api_server.is_some();
         let api_port = self.api_server.as_ref().map(|server| server.port);
         let api_error = self.api_error.clone();
-        let any_scanning = self.tabs.iter().any(|tab| tab.scanning);
+        let any_busy = self
+            .tabs
+            .iter()
+            .any(|tab| tab.scanning || tab.vision.is_some());
         let mut section = self.settings_section;
         let mut new_brand_keyword = self.settings_brand_keyword.clone();
 
@@ -159,7 +162,7 @@ impl ExifStudioApp {
                                                 &mut draft,
                                                 &p,
                                                 PerformanceCtx {
-                                                    any_scanning,
+                                                    any_scanning: any_busy,
                                                     usage,
                                                     metadata_size,
                                                     metadata_records,
@@ -410,6 +413,11 @@ impl ExifStudioApp {
                     "Local watermark visual index cleared",
                 ),
             );
+        }
+        if !ctx.egui_wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            cancel = true;
         }
         if apply {
             self.apply_settings(ctx);
@@ -716,8 +724,8 @@ fn show_performance_section(
             ui.add_space(4.0);
             ui.label(
                 RichText::new(i18n::tr(
-                    "扫描进行中，缓存目录暂不可切换。",
-                    "Cannot switch cache directory while a scan is active.",
+                    "扫描或视觉分析进行中，缓存目录暂不可切换。",
+                    "Cannot switch cache directory while scanning or analyzing.",
                 ))
                 .size(10.5)
                 .color(p.amber),
@@ -1361,6 +1369,8 @@ fn is_settings_dirty(draft: &settings::Settings, saved: &settings::Settings) -> 
         || draft.api_enabled != saved.api_enabled
         || draft.api_allow_annotations != saved.api_allow_annotations
         || draft.api_port != saved.api_port
+        || draft.stats_bar_hover_preview != saved.stats_bar_hover_preview
+        || draft.duplicates_infinite_waterfall != saved.duplicates_infinite_waterfall
         || draft.api_token != saved.api_token
 }
 

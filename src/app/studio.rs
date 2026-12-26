@@ -52,9 +52,11 @@ pub(super) struct StudioState {
     pub invisible_passphrase: String,
     pub preview_dirty: bool,
     pub preview_busy: bool,
-    pub preview_rx: Option<Receiver<Result<egui::ColorImage, String>>>,
+    pub preview_seq: u64,
+    pub preview_rx: Option<Receiver<(u64, Result<egui::ColorImage, String>)>>,
     pub preview_texture: Option<egui::TextureHandle>,
     pub export_busy: bool,
+    pub export_tab_id: Option<u64>,
     pub export_rx: Option<Receiver<FrameExportReport>>,
     pub message: Option<(bool, String)>,
     pub last_output: Option<PathBuf>,
@@ -65,6 +67,7 @@ pub(super) struct StudioState {
     pub wm_extract_passphrase: String,
     pub wm_extract_path: Option<PathBuf>,
     pub wm_busy: bool,
+    pub wm_tab_id: Option<u64>,
     wm_rx: Option<Receiver<Result<StudioWmOutcome, String>>>,
     pub wm_message: Option<(bool, String)>,
     pub wm_last_output: Option<PathBuf>,
@@ -90,9 +93,11 @@ impl StudioState {
             invisible_passphrase: String::new(),
             preview_dirty: false,
             preview_busy: false,
+            preview_seq: 0,
             preview_rx: None,
             preview_texture: None,
             export_busy: false,
+            export_tab_id: None,
             export_rx: None,
             message: None,
             last_output: None,
@@ -102,11 +107,31 @@ impl StudioState {
             wm_extract_passphrase: String::new(),
             wm_extract_path: None,
             wm_busy: false,
+            wm_tab_id: None,
             wm_rx: None,
             wm_message: None,
             wm_last_output: None,
             wm_last_extract: None,
         }
+    }
+
+    pub fn sync_from_settings(&mut self, settings: &crate::settings::Settings) {
+        self.style = settings.frame_style;
+        self.only_private_logo = settings.frame_logo.only_private_logo;
+        self.folder = settings.frame_folder.clone();
+        self.wm_folder = settings.watermark_folder.clone();
+        self.preview_dirty = true;
+    }
+
+    pub fn clear_preview_state(&mut self) {
+        self.primary_path = None;
+        self.meta = None;
+        self.preview_texture = None;
+        self.preview_dirty = false;
+        self.preview_busy = false;
+        self.preview_seq = self.preview_seq.wrapping_add(1);
+        self.preview_rx = None;
+        self.message = None;
     }
 
     pub fn is_busy(&self) -> bool {
@@ -163,23 +188,26 @@ impl ExifStudioApp {
             }
         }
 
-        if let Some(res) = preview_result {
-            match res {
-                Ok(color) => {
-                    self.studio.preview_texture = Some(ctx.load_texture(
-                        "studio-frame-preview",
-                        color,
-                        egui::TextureOptions::LINEAR,
-                    ));
-                }
-                Err(err) => {
-                    self.studio.message = Some((false, err));
+        if let Some((seq, res)) = preview_result {
+            if seq == self.studio.preview_seq {
+                match res {
+                    Ok(color) => {
+                        self.studio.preview_texture = Some(ctx.load_texture(
+                            "studio-frame-preview",
+                            color,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                    Err(err) => {
+                        self.studio.message = Some((false, err));
+                    }
                 }
             }
             ctx.request_repaint();
         }
 
         if let Some(report) = export_result {
+            let export_tab_id = self.studio.export_tab_id.take();
             let mut new_paths = Vec::new();
             for item in report.exported {
                 if let Some(rec) = item.invisible_record {
@@ -229,8 +257,7 @@ impl ExifStudioApp {
                 ));
             }
             if !new_paths.is_empty()
-                && !self.settings.hide_output_subfolders
-                && let Some(tab_id) = self.active.and_then(|idx| self.tabs.get(idx)).map(|t| t.id)
+                && let Some(tab_id) = export_tab_id
             {
                 for p in &new_paths {
                     self.register_watermark_output(tab_id, p);
@@ -240,6 +267,7 @@ impl ExifStudioApp {
         }
 
         if let Some(res) = wm_result {
+            let wm_tab_id = self.studio.wm_tab_id.take();
             match res {
                 Ok(StudioWmOutcome::Embedded {
                     path,
@@ -263,6 +291,9 @@ impl ExifStudioApp {
                     } else {
                         format!("已生成 v2 抗裁剪暗水印副本{size_hint}（元数据复制跳过）")
                     };
+                    if let Some(tab_id) = wm_tab_id {
+                        self.register_watermark_output(tab_id, &path);
+                    }
                     self.studio.wm_last_output = Some(path);
                     self.studio.wm_message = Some((true, msg));
                 }
@@ -404,7 +435,7 @@ impl ExifStudioApp {
 
         match self.studio.mode {
             StudioMode::Frame => self.show_studio_frame_pane(ui, tab, selected_img_count),
-            StudioMode::Invisible => self.show_studio_invisible_pane(ui),
+            StudioMode::Invisible => self.show_studio_invisible_pane(ui, tab.id),
         }
     }
 
@@ -934,7 +965,9 @@ impl ExifStudioApp {
             match frame_watermark::import_logo_file(&path, "private_logo") {
                 Ok(saved) => {
                     self.settings.frame_logo.private_logo_path = Some(saved);
-                    self.settings.save();
+                    self.settings_draft.frame_logo.private_logo_path =
+                        self.settings.frame_logo.private_logo_path.clone();
+                    self.save_settings();
                     self.studio.preview_dirty = true;
                     self.set_toast(
                         ToastKind::Success,
@@ -970,7 +1003,9 @@ impl ExifStudioApp {
                             logo_path: saved,
                         });
                     }
-                    self.settings.save();
+                    self.settings_draft.frame_logo.brand_rules =
+                        self.settings.frame_logo.brand_rules.clone();
+                    self.save_settings();
                     self.studio.preview_dirty = true;
                     self.set_toast(
                         ToastKind::Success,
@@ -996,7 +1031,7 @@ impl ExifStudioApp {
         }
     }
 
-    fn show_studio_invisible_pane(&mut self, ui: &mut egui::Ui) {
+    fn show_studio_invisible_pane(&mut self, ui: &mut egui::Ui, tab_id: u64) {
         let p = widgets::palette(ui);
         let current_img = self.studio.primary_path.clone();
         let mut run_embed = false;
@@ -1068,20 +1103,31 @@ impl ExifStudioApp {
                         );
                     });
                     ui.add_space(8.0);
-                    if ui
-                        .add_enabled(
-                            !self.studio.wm_busy
-                                && current_img.is_some()
-                                && !self.studio.wm_text.trim().is_empty(),
-                            widgets::button_primary_widget(
-                                ui,
-                                i18n::tr("生成暗水印副本", "Embed Watermark Copy"),
-                            ),
-                        )
-                        .clicked()
-                    {
-                        run_embed = true;
-                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui
+                            .add_enabled(
+                                !self.studio.wm_busy
+                                    && current_img.is_some()
+                                    && !self.studio.wm_text.trim().is_empty(),
+                                widgets::button_primary_widget(
+                                    ui,
+                                    i18n::tr("生成暗水印副本", "Embed Watermark Copy"),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            run_embed = true;
+                        }
+                        if self.studio.wm_busy {
+                            widgets::spinner(ui, 14.0);
+                            ui.label(
+                                RichText::new(i18n::tr("正在处理…", "Processing…"))
+                                    .size(11.5)
+                                    .color(p.coffee),
+                            );
+                        }
+                    });
                 });
 
                 ui.add_space(12.0);
@@ -1181,7 +1227,7 @@ impl ExifStudioApp {
             self.studio.wm_extract_path = Some(path);
         }
         if run_embed && let Some(src) = current_img {
-            self.start_studio_wm_embed(src);
+            self.start_studio_wm_embed(tab_id, src);
         } else if run_extract
             && let Some(target) = self.studio.wm_extract_path.clone().or(current_img)
         {
@@ -1198,6 +1244,8 @@ impl ExifStudioApp {
         };
         self.studio.preview_dirty = false;
         self.studio.preview_busy = true;
+        self.studio.preview_seq = self.studio.preview_seq.wrapping_add(1);
+        let seq = self.studio.preview_seq;
         let mut logo = self.settings.frame_logo.clone();
         logo.only_private_logo = self.studio.only_private_logo;
         let opts = FrameRenderOptions {
@@ -1217,7 +1265,7 @@ impl ExifStudioApp {
                     let size = [rgba.width() as usize, rgba.height() as usize];
                     egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
                 });
-                let _ = tx.send(res);
+                let _ = tx.send((seq, res));
             })
             .expect("无法启动画框工坊预览线程");
     }
@@ -1251,7 +1299,7 @@ impl ExifStudioApp {
             dirty = true;
         }
         if dirty {
-            self.settings.save();
+            self.save_settings();
         }
         let paths = if batch {
             tab.selected_image_paths()
@@ -1287,6 +1335,7 @@ impl ExifStudioApp {
         let batch_threads = self.settings.batch_write_threads;
         let (tx, rx) = mpsc::channel();
         self.studio.export_busy = true;
+        self.studio.export_tab_id = Some(tab.id);
         self.studio.export_rx = Some(rx);
         self.studio.message = None;
 
@@ -1355,7 +1404,7 @@ impl ExifStudioApp {
             .expect("无法启动画框工坊导出线程");
     }
 
-    fn start_studio_wm_embed(&mut self, source: PathBuf) {
+    fn start_studio_wm_embed(&mut self, tab_id: u64, source: PathBuf) {
         let folder = match watermark::validate_folder_name(&self.studio.wm_folder) {
             Ok(f) => f,
             Err(err) => {
@@ -1363,6 +1412,12 @@ impl ExifStudioApp {
                 return;
             }
         };
+        self.studio.wm_folder = folder.clone();
+        if self.settings.watermark_folder != folder {
+            self.settings.watermark_folder = folder.clone();
+            self.settings_draft.watermark_folder = folder.clone();
+            self.save_settings();
+        }
         let output = match watermark::default_output_path(&source, &folder) {
             Ok(p) => p,
             Err(err) => {
@@ -1375,6 +1430,7 @@ impl ExifStudioApp {
         let robust = self.settings.watermark_robust;
         let (tx, rx) = mpsc::channel();
         self.studio.wm_busy = true;
+        self.studio.wm_tab_id = Some(tab_id);
         self.studio.wm_rx = Some(rx);
         self.studio.wm_message = None;
         std::thread::Builder::new()

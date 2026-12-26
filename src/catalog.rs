@@ -9,7 +9,7 @@ use crate::model::path_key;
 use crate::platform;
 
 const CATALOG_VERSION: u32 = 1;
-const MAX_CATALOG_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CATALOG_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_RECORDS: usize = 200_000;
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -76,12 +76,30 @@ impl RatingCatalog {
             return;
         }
         self.trim();
-        let catalog = CatalogFile {
-            version: CATALOG_VERSION,
-            entries: self.entries.clone(),
-        };
-        let Ok(bytes) = serde_json::to_vec(&catalog) else {
-            return;
+        let bytes = loop {
+            let catalog = CatalogFile {
+                version: CATALOG_VERSION,
+                entries: self.entries.clone(),
+            };
+            let Ok(encoded) = serde_json::to_vec(&catalog) else {
+                return;
+            };
+            if (encoded.len() as u64) <= MAX_CATALOG_FILE_BYTES || self.entries.is_empty() {
+                break encoded;
+            }
+            let target = (self.entries.len() * 3 / 4).max(1);
+            let mut newest: Vec<(String, u64)> = self
+                .entries
+                .iter()
+                .map(|(key, record)| (key.clone(), record.updated_at))
+                .collect();
+            newest.sort_by_key(|(_, updated_at)| std::cmp::Reverse(*updated_at));
+            let keep: std::collections::HashSet<String> = newest
+                .into_iter()
+                .take(target)
+                .map(|(key, _)| key)
+                .collect();
+            self.entries.retain(|key, _| keep.contains(key));
         };
         let Some(parent) = self.path.parent() else {
             return;
@@ -92,13 +110,22 @@ impl RatingCatalog {
         let temporary = self
             .path
             .with_extension(format!("tmp-{}", std::process::id()));
-        if fs::write(&temporary, bytes).is_err() {
+        let write_ok = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()
+        })();
+        if write_ok.is_err() {
+            let _ = fs::remove_file(&temporary);
             return;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600));
         }
         if fs::rename(&temporary, &self.path).is_ok() {
             self.dirty = false;

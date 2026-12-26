@@ -1,5 +1,6 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -7,7 +8,7 @@ use eframe::egui::ColorImage;
 use image::{DynamicImage, ImageFormat};
 
 use crate::cache::CacheStore;
-use crate::exif_io::read_embedded_thumbnail;
+use crate::exif_io::read_embedded_thumbnail_with_orientation;
 use crate::model::is_video_extension;
 use crate::video_poster;
 
@@ -30,28 +31,61 @@ pub struct ImageResult {
 pub struct ImageService {
     tx: Sender<ImageJob>,
     rx: Receiver<ImageResult>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for ImageService {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 impl ImageService {
     pub fn new(name: &str, workers: usize, cache: Arc<CacheStore>) -> Self {
+        Self::with_options(name, workers, cache, false)
+    }
+
+    pub fn new_coalescing(name: &str, cache: Arc<CacheStore>) -> Self {
+        Self::with_options(name, 1, cache, true)
+    }
+
+    fn with_options(
+        name: &str,
+        workers: usize,
+        cache: Arc<CacheStore>,
+        coalesce_latest: bool,
+    ) -> Self {
         let (tx, rx) = mpsc::channel::<ImageJob>();
         let (result_tx, result_rx) = mpsc::channel::<ImageResult>();
         let jobs = Arc::new(Mutex::new(rx));
+        let cancelled = Arc::new(AtomicBool::new(false));
         for index in 0..workers.max(1) {
             let jobs = jobs.clone();
             let result_tx = result_tx.clone();
             let cache = cache.clone();
+            let worker_cancel = cancelled.clone();
             std::thread::Builder::new()
                 .name(format!("{name}-{index}"))
                 .spawn(move || {
                     loop {
+                        if worker_cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
                         let job = {
                             let jobs = jobs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                            jobs.recv()
+                            let Ok(mut first) = jobs.recv() else {
+                                return;
+                            };
+                            if coalesce_latest {
+                                while let Ok(newer) = jobs.try_recv() {
+                                    first = newer;
+                                }
+                            }
+                            first
                         };
-                        let Ok(job) = job else {
+                        if worker_cancel.load(Ordering::Relaxed) {
                             return;
-                        };
+                        }
                         let result = load_job(&job, &cache);
                         if result_tx
                             .send(ImageResult {
@@ -68,7 +102,11 @@ impl ImageService {
                 })
                 .expect("failed to start image worker");
         }
-        Self { tx, rx: result_rx }
+        Self {
+            tx,
+            rx: result_rx,
+            cancelled,
+        }
     }
 
     pub fn request(&self, job: ImageJob) {
@@ -91,33 +129,53 @@ fn load_job(job: &ImageJob, cache: &CacheStore) -> Result<ColorImage, String> {
         return Ok(to_color_image(image));
     }
 
-    let decoded = if is_video(&job.path) {
-        video_poster::load_poster(&job.path, job.max_size)?
+    let (decoded, orientation) = if is_video(&job.path) {
+        (video_poster::load_poster(&job.path, job.max_size)?, 1)
     } else {
-        decode_source(&job.path, job.max_size)?
+        decode_source(&job.path, job.max_size, job.orientation)?
     };
-    let oriented = apply_orientation(decoded, job.orientation);
+    let oriented = apply_orientation(decoded, orientation);
     let thumb = oriented.thumbnail(job.max_size, job.max_size);
     store_thumbnail(cache, job.cache_key, &thumb);
     Ok(to_color_image(thumb))
 }
 
-fn decode_source(path: &Path, max_size: u32) -> Result<DynamicImage, String> {
+fn decode_source(
+    path: &Path,
+    max_size: u32,
+    main_orientation: u16,
+) -> Result<(DynamicImage, u16), String> {
     if max_size <= EMBEDDED_THUMBNAIL_MAX
         && is_jpeg(path)
-        && let Some(bytes) = read_embedded_thumbnail(path)
+        && let Some((bytes, thumb_orientation)) = read_embedded_thumbnail_with_orientation(path)
         && let Ok(image) = image::load_from_memory(&bytes)
         && image.width().max(image.height()) >= max_size
     {
-        return Ok(image);
+        let orientation = if let Some(o) = thumb_orientation {
+            o
+        } else if matches!(main_orientation, 5..=8) {
+            // Many cameras/editors pre-rotate IFD1 thumbnails upright without setting IFD1 Orientation.
+            if let Ok((mw, mh)) = image::image_dimensions(path)
+                && mw != mh
+                && (image.width() > image.height()) != (mw > mh)
+            {
+                1
+            } else {
+                main_orientation
+            }
+        } else {
+            main_orientation
+        };
+        return Ok((image, orientation));
     }
     let reader = image::ImageReader::open(path)
         .map_err(|error| format!("无法打开图片：{error}"))?
         .with_guessed_format()
         .map_err(|error| format!("无法识别图片格式：{error}"))?;
-    reader
+    let image = reader
         .decode()
-        .map_err(|error| format!("无法解码预览：{error}"))
+        .map_err(|error| format!("无法解码预览：{error}"))?;
+    Ok((image, main_orientation))
 }
 
 fn store_thumbnail(cache: &CacheStore, key: u64, image: &DynamicImage) {

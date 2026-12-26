@@ -1,16 +1,20 @@
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{Local, NaiveDateTime};
 use exif::{Context, Field, In, Reader, Tag, Value};
+use little_exif::endian::Endian;
 use little_exif::exif_tag::ExifTag;
+use little_exif::filetype::FileExtension;
+use little_exif::ifd::ExifTagGroup;
 use little_exif::metadata::Metadata;
 use little_exif::rational::uR64;
 
-use crate::model::{
-    ImageInfo, format_datetime, format_exposure, format_friendly_datetime, trim_float,
-};
+use crate::model::{ImageInfo, format_datetime, format_friendly_datetime, trim_float};
+
+static WRITE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Default)]
 pub struct ExifField {
@@ -82,10 +86,12 @@ pub fn read_image_info(path: &Path) -> (ImageInfo, Option<String>) {
         info.taken_at = find_ascii(exif, Tag::DateTimeOriginal)
             .as_deref()
             .and_then(parse_exif_datetime);
-        info.width =
-            find_uint(exif, Tag::PixelXDimension).or_else(|| find_uint(exif, Tag::ImageWidth));
-        info.height =
-            find_uint(exif, Tag::PixelYDimension).or_else(|| find_uint(exif, Tag::ImageLength));
+        info.width = find_uint(exif, Tag::PixelXDimension)
+            .or_else(|| find_uint(exif, Tag::ImageWidth))
+            .filter(|&v| v > 0);
+        info.height = find_uint(exif, Tag::PixelYDimension)
+            .or_else(|| find_uint(exif, Tag::ImageLength))
+            .filter(|&v| v > 0);
     }
 
     // kamadak-exif 无法读取 PNG 等容器中由 little_exif 写入的 EXIF，退回读取可编辑字段。
@@ -139,12 +145,12 @@ fn groups_from_exif(exif: &exif::Exif) -> Vec<ExifGroup> {
         if field.ifd_num == In::THUMBNAIL || is_noise_tag(field.tag) {
             continue;
         }
-        if field.tag == Tag::LensModel {
-            has_lens_model = true;
-        }
         let Some(value) = field_text(field, exif) else {
             continue;
         };
+        if field.tag == Tag::LensModel {
+            has_lens_model = true;
+        }
         let tag_name = field.tag.to_string();
         let label = tag_label(&tag_name);
         let item = ExifField {
@@ -351,6 +357,7 @@ fn read_exif(path: &Path) -> Result<exif::Exif, String> {
     Reader::new()
         .continue_on_error(true)
         .read_from_container(&mut reader)
+        .or_else(|e| e.distill_partial_result(|_| {}))
         .map_err(|e| format!("未找到可读取的 EXIF：{e}"))
 }
 
@@ -368,6 +375,11 @@ fn supports_editable_fallback(path: &Path) -> bool {
 /// 相机 JPEG 通常内嵌一张 160–1024px 的预览图，缩略图列表优先复用它，
 /// 避免为每张小图完整解码 2000 万像素的原始文件。
 pub fn read_embedded_thumbnail(path: &Path) -> Option<Vec<u8>> {
+    read_embedded_thumbnail_with_orientation(path).map(|(bytes, _)| bytes)
+}
+
+/// 返回内嵌 IFD1 缩略图字节及 IFD1 自身的 Orientation（若存在）。
+pub fn read_embedded_thumbnail_with_orientation(path: &Path) -> Option<(Vec<u8>, Option<u16>)> {
     let exif = read_exif(path).ok()?;
     let offset = exif
         .get_field(Tag::JPEGInterchangeFormat, In::THUMBNAIL)?
@@ -380,15 +392,21 @@ pub fn read_embedded_thumbnail(path: &Path) -> Option<Vec<u8>> {
     if length == 0 || length > 4 * 1024 * 1024 {
         return None;
     }
-    exif.buf()
+    let bytes = exif
+        .buf()
         .get(offset..offset.checked_add(length)?)
-        .map(|bytes| bytes.to_vec())
+        .map(|bytes| bytes.to_vec())?;
+    let thumb_orientation = exif
+        .get_field(Tag::Orientation, In::THUMBNAIL)
+        .and_then(|f| f.value.get_uint(0))
+        .filter(|v| (1..=8).contains(v))
+        .map(|v| v as u16);
+    Some((bytes, thumb_orientation))
 }
 
 fn find_field(exif: &exif::Exif, tag: Tag) -> Option<&Field> {
     exif.fields()
         .find(|f| f.tag == tag && f.ifd_num == In::PRIMARY)
-        .or_else(|| exif.fields().find(|f| f.tag == tag))
 }
 
 fn find_ascii(exif: &exif::Exif, tag: Tag) -> Option<String> {
@@ -509,26 +527,40 @@ fn find_uint(exif: &exif::Exif, tag: Tag) -> Option<u32> {
 fn find_rational(exif: &exif::Exif, tag: Tag) -> Option<f64> {
     let field = find_field(exif, tag)?;
     match &field.value {
-        Value::Rational(values) => values.first().map(|v| v.to_f64()),
+        Value::Rational(values) => values
+            .first()
+            .filter(|v| v.denom != 0)
+            .map(|v| v.to_f64())
+            .filter(|v| v.is_finite()),
         _ => field.value.get_uint(0).map(f64::from),
     }
 }
 
 fn find_gps(exif: &exif::Exif) -> Option<(f64, f64)> {
-    let lat = gps_coordinate(exif, Tag::GPSLatitude, Tag::GPSLatitudeRef)?;
-    let lon = gps_coordinate(exif, Tag::GPSLongitude, Tag::GPSLongitudeRef)?;
+    let lat = gps_coordinate(exif, Tag::GPSLatitude, Tag::GPSLatitudeRef, 90.0)?;
+    let lon = gps_coordinate(exif, Tag::GPSLongitude, Tag::GPSLongitudeRef, 180.0)?;
     Some((lat, lon))
 }
 
-fn gps_coordinate(exif: &exif::Exif, coord: Tag, reference: Tag) -> Option<f64> {
+fn gps_coordinate(exif: &exif::Exif, coord: Tag, reference: Tag, max_abs: f64) -> Option<f64> {
     let field = find_field(exif, coord)?;
     let values = match &field.value {
         Value::Rational(values) if values.len() >= 3 => values,
         _ => return None,
     };
+    if values[0].denom == 0 || values[1].denom == 0 || values[2].denom == 0 {
+        return None;
+    }
     let degrees = values[0].to_f64() + values[1].to_f64() / 60.0 + values[2].to_f64() / 3600.0;
-    let reference = find_ascii(exif, reference).unwrap_or_default();
-    let sign = match reference.chars().next() {
+    if !degrees.is_finite() || degrees < 0.0 || degrees > max_abs {
+        return None;
+    }
+    let ref_text = find_ascii(exif, reference).unwrap_or_default();
+    let ref_char = ref_text.trim().to_ascii_uppercase().chars().next();
+    if ref_char.is_none() && degrees == 0.0 {
+        return None;
+    }
+    let sign = match ref_char {
         Some('S') | Some('W') => -1.0,
         _ => 1.0,
     };
@@ -618,12 +650,52 @@ fn tag_label(name: &str) -> &str {
     }
 }
 
-fn load_metadata(path: &Path) -> Result<Metadata, String> {
-    match Metadata::new_from_path(path) {
-        Ok(meta) => Ok(meta),
-        Err(error) if is_missing_metadata(&error) => Ok(Metadata::new()),
+fn detect_file_extension(path: &Path, bytes: &[u8]) -> Result<FileExtension, String> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    if let Some(detected) = FileExtension::auto_detect(&mut cursor) {
+        return Ok(match detected {
+            FileExtension::PNG { .. } => FileExtension::PNG {
+                as_zTXt_chunk: false,
+            },
+            other => other,
+        });
+    }
+    let ext = path
+        .extension()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" => Ok(FileExtension::JPEG),
+        "png" => Ok(FileExtension::PNG {
+            as_zTXt_chunk: false,
+        }),
+        "tif" | "tiff" => Ok(FileExtension::TIFF),
+        "webp" => Ok(FileExtension::WEBP),
+        "heic" | "heif" | "hif" | "avif" => Ok(FileExtension::HEIF),
+        "jxl" => Ok(FileExtension::JXL),
+        _ => Err(format!("不支持的图片格式：{ext}")),
+    }
+}
+
+fn load_metadata_from_bytes(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(Metadata, FileExtension), String> {
+    let file_ext = detect_file_extension(path, bytes)?;
+    if matches!(file_ext, FileExtension::NAKED_JXL) {
+        return Ok((Metadata::new(), file_ext));
+    }
+    let buf = bytes.to_vec();
+    match Metadata::new_from_vec(&buf, file_ext) {
+        Ok(meta) => Ok((meta, file_ext)),
+        Err(error) if is_missing_metadata(&error) => Ok((Metadata::new(), file_ext)),
         Err(error) => Err(format!("无法解析 EXIF：{error}")),
     }
+}
+
+fn load_metadata(path: &Path) -> Result<Metadata, String> {
+    let bytes = fs::read(path).map_err(|e| format!("无法读取文件：{e}"))?;
+    load_metadata_from_bytes(path, &bytes).map(|(meta, _)| meta)
 }
 
 fn is_missing_metadata(error: &std::io::Error) -> bool {
@@ -635,9 +707,13 @@ fn is_missing_metadata(error: &std::io::Error) -> bool {
         "No meta box found",
         "No iinf box found",
         "No iloc box found",
+        "Expected first chunk of WebP",
+        "No EXIF chunk according to VP8X",
+        "Simple JXL codestream",
     ]
     .iter()
     .any(|marker| text.contains(marker))
+        || error.kind() == std::io::ErrorKind::UnexpectedEof
 }
 
 pub fn read_editable(path: &Path) -> Result<EditFields, String> {
@@ -670,26 +746,34 @@ pub fn read_editable(path: &Path) -> Result<EditFields, String> {
 
     if let Some(v) = u16_tag(&meta, &ExifTag::ISO(Vec::new())).and_then(|v| v.first().copied()) {
         fields.iso = v.to_string();
+    } else if let Some(v) =
+        u32_tag(&meta, &ExifTag::ISOSpeed(Vec::new())).and_then(|v| v.first().copied())
+    {
+        fields.iso = v.to_string();
     }
     if let Some(v) =
         rational_tag(&meta, &ExifTag::FNumber(Vec::new())).and_then(|v| v.into_iter().next())
     {
-        fields.f_number = trim_float(f64::from(v), 1);
+        let f = f64::from(v);
+        if f.is_finite() {
+            fields.f_number = trim_float(f, 2);
+        }
     }
     if let Some(v) =
         rational_tag(&meta, &ExifTag::ExposureTime(Vec::new())).and_then(|v| v.into_iter().next())
     {
         let seconds = f64::from(v);
-        fields.exposure_time = if seconds > 0.0 && seconds < 1.0 {
-            format_exposure(seconds).trim_end_matches('s').to_string()
-        } else {
-            trim_float(seconds, 3)
-        };
+        if seconds.is_finite() && seconds > 0.0 {
+            fields.exposure_time = format_editable_exposure(seconds);
+        }
     }
     if let Some(v) =
         rational_tag(&meta, &ExifTag::FocalLength(Vec::new())).and_then(|v| v.into_iter().next())
     {
-        fields.focal_length = trim_float(f64::from(v), 1);
+        let fl = f64::from(v);
+        if fl.is_finite() {
+            fields.focal_length = trim_float(fl, 2);
+        }
     }
     if let Some(v) = u16_tag(&meta, &ExifTag::FocalLengthIn35mmFormat(Vec::new()))
         .and_then(|v| v.first().copied())
@@ -707,23 +791,33 @@ pub fn read_editable(path: &Path) -> Result<EditFields, String> {
     let lat_ref = string_tag(&meta, &ExifTag::GPSLatitudeRef(String::new()));
     if let Some(values) = lat
         && values.len() >= 3
+        && let Some(mut value) = dms_to_decimal(&values)
     {
-        let mut value = dms_to_decimal(&values);
-        if lat_ref.starts_with('S') {
+        if lat_ref.trim().to_ascii_uppercase().starts_with('S') {
             value = -value;
         }
-        fields.gps_latitude = trim_float(value, 6);
+        if value.is_finite()
+            && (-90.0..=90.0).contains(&value)
+            && (!lat_ref.trim().is_empty() || value != 0.0)
+        {
+            fields.gps_latitude = trim_float(value, 6);
+        }
     }
     let lon = rational_tag(&meta, &ExifTag::GPSLongitude(Vec::new()));
     let lon_ref = string_tag(&meta, &ExifTag::GPSLongitudeRef(String::new()));
     if let Some(values) = lon
         && values.len() >= 3
+        && let Some(mut value) = dms_to_decimal(&values)
     {
-        let mut value = dms_to_decimal(&values);
-        if lon_ref.starts_with('W') {
+        if lon_ref.trim().to_ascii_uppercase().starts_with('W') {
             value = -value;
         }
-        fields.gps_longitude = trim_float(value, 6);
+        if value.is_finite()
+            && (-180.0..=180.0).contains(&value)
+            && (!lon_ref.trim().is_empty() || value != 0.0)
+        {
+            fields.gps_longitude = trim_float(value, 6);
+        }
     }
     if let Some(values) = rational_tag(&meta, &ExifTag::GPSAltitude(Vec::new()))
         && let Some(v) = values.into_iter().next()
@@ -746,13 +840,157 @@ pub struct SaveOutcome {
     pub backup: Option<PathBuf>,
 }
 
+fn format_editable_exposure(seconds: f64) -> String {
+    if seconds > 0.0 && seconds < 1.0 {
+        let inv = 1.0 / seconds;
+        let denom = inv.round();
+        if denom >= 2.0 && (inv - denom).abs() < 1e-3 {
+            return format!("1/{}", denom as u64);
+        }
+        return trim_float(seconds, 4);
+    }
+    trim_float(seconds, 3)
+}
+
+fn create_backup_copy(path: &Path) -> Result<PathBuf, String> {
+    let file_name = path
+        .file_name()
+        .map(|v| v.to_string_lossy().to_string())
+        .unwrap_or_else(|| "image".to_string());
+    let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let mut backup_path = path.with_file_name(format!("{file_name}.{stamp}.bak"));
+    let mut index = 1;
+    while backup_path.exists() {
+        backup_path = path.with_file_name(format!("{file_name}.{stamp}-{index}.bak"));
+        index += 1;
+    }
+    fs::copy(path, &backup_path).map_err(|e| format!("创建备份失败：{e}"))?;
+    Ok(backup_path)
+}
+
+fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let seq = WRITE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|v| v.to_string_lossy().to_string())
+        .unwrap_or_else(|| "image".to_string());
+    let tmp = path.with_file_name(format!(
+        "{file_name}.lumina-tmp-{}-{seq}",
+        std::process::id()
+    ));
+    let write_res = (|| -> Result<(), String> {
+        let mut file = File::create(&tmp).map_err(|e| format!("无法创建临时文件：{e}"))?;
+        std::io::Write::write_all(&mut file, bytes)
+            .map_err(|e| format!("写入临时文件失败：{e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("同步临时文件失败：{e}"))?;
+        drop(file);
+        fs::rename(&tmp, path).map_err(|e| format!("替换目标文件失败：{e}"))
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn has_relocatable_makernote(meta: &Metadata) -> bool {
+    let Some(ExifTag::MakerNote(bytes)) = meta.get_tag(&ExifTag::MakerNote(Vec::new())).next()
+    else {
+        return false;
+    };
+    if bytes.starts_with(b"Panasonic\0\0\0") {
+        return true;
+    }
+    let make = string_tag(meta, &ExifTag::Make(String::new())).to_ascii_lowercase();
+    make.contains("canon") || make.contains("olympus") || make.contains("sony")
+}
+
+fn preserve_lens_and_drop_unsafe_makernote(
+    path: &Path,
+    meta: &mut Metadata,
+    allow_lens_fill: bool,
+) {
+    if !has_relocatable_makernote(meta) {
+        return;
+    }
+    if allow_lens_fill
+        && string_tag(meta, &ExifTag::LensModel(String::new()))
+            .trim()
+            .is_empty()
+        && let Ok(exif) = read_exif(path)
+        && let Some(lens) = find_makernote_lens(
+            &exif,
+            Some(&string_tag(meta, &ExifTag::Make(String::new()))),
+        )
+    {
+        meta.set_tag(ExifTag::LensModel(lens));
+    }
+    // little_exif relocates IFD offsets without patching TIFF-relative MakerNote pointers.
+    meta.remove_tag_by_hex_group(0x927c, ExifTagGroup::EXIF);
+}
+
+fn finalize_and_write_metadata(
+    path: &Path,
+    mut file_bytes: Vec<u8>,
+    file_ext: FileExtension,
+    meta: &Metadata,
+    make_backup: bool,
+    already_stripped: bool,
+) -> Result<SaveOutcome, String> {
+    if matches!(file_ext, FileExtension::NAKED_JXL) {
+        return Err("裸 JXL 码流不支持写入 EXIF 容器元数据".to_string());
+    }
+    if matches!(file_ext, FileExtension::WEBP) && file_bytes.len() % 2 != 0 {
+        return Err("WebP 文件长度为奇数，不符合 RIFF 对齐要求，已取消写入".to_string());
+    }
+    let has_tags = meta.into_iter().count() > 0;
+    if has_tags {
+        if matches!(file_ext, FileExtension::JPEG) {
+            let encoded = meta.encode().map_err(|e| format!("编码 EXIF 失败：{e}"))?;
+            if encoded.len() > 65_527 {
+                return Err("EXIF 数据超过 JPEG APP1 64KB 上限，已取消写入以防损坏文件".to_string());
+            }
+        }
+        meta.write_to_vec(&mut file_bytes, file_ext)
+            .map_err(|e| format!("写入 EXIF 失败：{e}"))?;
+    } else if !already_stripped
+        && let Err(err) = Metadata::clear_metadata(&mut file_bytes, file_ext)
+        && !is_missing_metadata(&err)
+    {
+        return Err(format!("清空 EXIF 失败：{err}"));
+    }
+    let backup = if make_backup {
+        Some(create_backup_copy(path)?)
+    } else {
+        None
+    };
+    if let Err(err) = write_bytes_atomically(path, &file_bytes) {
+        if let Some(bak) = &backup {
+            return Err(format!("{err}（备份保存在 {}）", bak.display()));
+        }
+        return Err(err);
+    }
+    Ok(SaveOutcome { backup })
+}
+
 pub fn save_edits(
     path: &Path,
     fields: &EditFields,
     make_backup: bool,
 ) -> Result<SaveOutcome, String> {
-    let mut meta =
-        load_metadata(path).map_err(|e| format!("无法读取现有 EXIF，已取消写入：{e}"))?;
+    save_edits_with_baseline(path, fields, None, make_backup)
+}
+
+pub fn save_edits_with_baseline(
+    path: &Path,
+    fields: &EditFields,
+    baseline: Option<&EditFields>,
+    make_backup: bool,
+) -> Result<SaveOutcome, String> {
+    let file_bytes = fs::read(path).map_err(|e| format!("无法读取原文件：{e}"))?;
+    let (mut meta, file_ext) = load_metadata_from_bytes(path, &file_bytes)
+        .map_err(|e| format!("无法读取现有 EXIF，已取消写入：{e}"))?;
 
     if (&meta).into_iter().count() == 0
         && let Ok(groups) = read_image_details(path)
@@ -763,93 +1001,300 @@ pub fn save_edits(
 
     validate_fields(fields)?;
 
-    set_or_remove_string(&mut meta, fields.description.trim(), |v| {
-        ExifTag::ImageDescription(v)
-    });
-    set_or_remove_string(&mut meta, fields.artist.trim(), ExifTag::Artist);
-    set_or_remove_string(&mut meta, fields.copyright.trim(), ExifTag::Copyright);
-    set_or_remove_string(&mut meta, fields.software.trim(), ExifTag::Software);
-    set_or_remove_string(&mut meta, fields.make.trim(), ExifTag::Make);
-    set_or_remove_string(&mut meta, fields.model.trim(), ExifTag::Model);
-    set_or_remove_string(&mut meta, fields.lens_make.trim(), ExifTag::LensMake);
-    set_or_remove_string(&mut meta, fields.lens_model.trim(), ExifTag::LensModel);
-    set_or_remove_string(&mut meta, fields.date_time_original.trim(), |v| {
-        ExifTag::DateTimeOriginal(v)
-    });
-    set_or_remove_string(&mut meta, fields.offset_time_original.trim(), |v| {
-        ExifTag::OffsetTimeOriginal(v)
-    });
-
-    if fields.user_comment.trim().is_empty() {
-        meta.remove_tag(ExifTag::UserComment(Vec::new()));
-    } else {
-        let mut raw = b"ASCII\0\0\0".to_vec();
-        raw.extend_from_slice(fields.user_comment.trim().as_bytes());
-        meta.set_tag(ExifTag::UserComment(raw));
-    }
-
-    if fields.iso.trim().is_empty() {
-        meta.remove_tag(ExifTag::ISO(Vec::new()));
-    } else {
-        let iso: u16 = fields
-            .iso
-            .trim()
-            .parse()
-            .map_err(|_| "ISO 必须是 0–65535 的整数".to_string())?;
-        meta.set_tag(ExifTag::ISO(vec![iso]));
-    }
-
-    set_or_remove_rational(&mut meta, fields.f_number.trim(), ExifTag::FNumber)?;
-    set_exposure(&mut meta, fields.exposure_time.trim())?;
-    set_or_remove_rational(&mut meta, fields.focal_length.trim(), |v| {
-        ExifTag::FocalLength(v)
-    })?;
-
-    if fields.focal_length_35mm.trim().is_empty() {
-        meta.remove_tag(ExifTag::FocalLengthIn35mmFormat(Vec::new()));
-    } else {
-        let value: u16 = fields
-            .focal_length_35mm
-            .trim()
-            .parse()
-            .map_err(|_| "35mm 等效焦距必须是整数".to_string())?;
-        meta.set_tag(ExifTag::FocalLengthIn35mmFormat(vec![value]));
-    }
-
-    if fields.orientation == 0 {
-        meta.remove_tag(ExifTag::Orientation(Vec::new()));
-    } else {
-        meta.set_tag(ExifTag::Orientation(vec![fields.orientation]));
-    }
-
-    set_gps(
-        &mut meta,
-        fields.gps_latitude.trim(),
-        fields.gps_longitude.trim(),
-        fields.gps_altitude.trim(),
-    )?;
-
-    let backup = if make_backup {
-        let file_name = path
-            .file_name()
-            .map(|v| v.to_string_lossy().to_string())
-            .unwrap_or_else(|| "image".to_string());
-        let stamp = Local::now().format("%Y%m%d-%H%M%S");
-        let mut backup_path = path.with_file_name(format!("{file_name}.{stamp}.bak"));
-        let mut index = 1;
-        while backup_path.exists() {
-            backup_path = path.with_file_name(format!("{file_name}.{stamp}-{index}.bak"));
-            index += 1;
-        }
-        fs::copy(path, &backup_path).map_err(|e| format!("创建备份失败：{e}"))?;
-        Some(backup_path)
-    } else {
-        None
+    let changed = |pick: fn(&EditFields) -> &String| -> bool {
+        baseline.is_none_or(|orig| pick(fields) != pick(orig))
     };
 
-    meta.write_to_file(path)
-        .map_err(|e| format!("写入 EXIF 失败：{e}"))?;
-    Ok(SaveOutcome { backup })
+    if changed(|f| &f.description) {
+        set_or_remove_string(&mut meta, fields.description.trim(), |v| {
+            ExifTag::ImageDescription(v)
+        });
+    }
+    if changed(|f| &f.artist) {
+        set_or_remove_string(&mut meta, fields.artist.trim(), ExifTag::Artist);
+    }
+    if changed(|f| &f.copyright) {
+        set_or_remove_string(&mut meta, fields.copyright.trim(), ExifTag::Copyright);
+    }
+    if changed(|f| &f.software) {
+        set_or_remove_string(&mut meta, fields.software.trim(), ExifTag::Software);
+    }
+    if changed(|f| &f.make) {
+        set_or_remove_string(&mut meta, fields.make.trim(), ExifTag::Make);
+    }
+    if changed(|f| &f.model) {
+        set_or_remove_string(&mut meta, fields.model.trim(), ExifTag::Model);
+    }
+    if changed(|f| &f.lens_make) {
+        set_or_remove_string(&mut meta, fields.lens_make.trim(), ExifTag::LensMake);
+    }
+    let lens_model_changed = changed(|f| &f.lens_model);
+    if lens_model_changed {
+        set_or_remove_string(&mut meta, fields.lens_model.trim(), ExifTag::LensModel);
+    }
+    if changed(|f| &f.date_time_original) {
+        let dt = fields.date_time_original.trim();
+        set_or_remove_string(&mut meta, dt, ExifTag::DateTimeOriginal);
+        if dt.is_empty() {
+            meta.remove_tag(ExifTag::CreateDate(String::new()));
+        } else {
+            meta.set_tag(ExifTag::CreateDate(dt.to_string()));
+            if meta
+                .get_tag(&ExifTag::ModifyDate(String::new()))
+                .next()
+                .is_some()
+            {
+                meta.set_tag(ExifTag::ModifyDate(dt.to_string()));
+            }
+        }
+    }
+    if changed(|f| &f.offset_time_original) {
+        let tz = fields.offset_time_original.trim();
+        set_or_remove_string(&mut meta, tz, ExifTag::OffsetTimeOriginal);
+        if tz.is_empty() {
+            meta.remove_tag(ExifTag::OffsetTimeDigitized(String::new()));
+            meta.remove_tag(ExifTag::OffsetTime(String::new()));
+        } else {
+            if meta
+                .get_tag(&ExifTag::OffsetTimeDigitized(String::new()))
+                .next()
+                .is_some()
+            {
+                meta.set_tag(ExifTag::OffsetTimeDigitized(tz.to_string()));
+            }
+            if meta
+                .get_tag(&ExifTag::OffsetTime(String::new()))
+                .next()
+                .is_some()
+            {
+                meta.set_tag(ExifTag::OffsetTime(tz.to_string()));
+            }
+        }
+    }
+
+    if changed(|f| &f.user_comment) {
+        let text = fields.user_comment.trim();
+        if text.is_empty() {
+            meta.remove_tag(ExifTag::UserComment(Vec::new()));
+        } else if text.is_ascii() {
+            let mut raw = b"ASCII\0\0\0".to_vec();
+            raw.extend_from_slice(text.as_bytes());
+            meta.set_tag(ExifTag::UserComment(raw));
+        } else {
+            let mut raw = b"UNICODE\0".to_vec();
+            let big = meta.get_endian() == Endian::Big;
+            for code_unit in text.encode_utf16() {
+                if big {
+                    raw.extend_from_slice(&code_unit.to_be_bytes());
+                } else {
+                    raw.extend_from_slice(&code_unit.to_le_bytes());
+                }
+            }
+            meta.set_tag(ExifTag::UserComment(raw));
+        }
+    }
+
+    if changed(|f| &f.iso) {
+        if fields.iso.trim().is_empty() {
+            meta.remove_tag(ExifTag::ISO(Vec::new()));
+            meta.remove_tag(ExifTag::ISOSpeed(Vec::new()));
+        } else {
+            let iso: u32 = fields
+                .iso
+                .trim()
+                .parse()
+                .map_err(|_| "ISO 必须是正整数".to_string())?;
+            if let Ok(iso16) = u16::try_from(iso) {
+                meta.set_tag(ExifTag::ISO(vec![iso16]));
+            } else {
+                meta.set_tag(ExifTag::ISO(vec![u16::MAX]));
+                meta.set_tag(ExifTag::ISOSpeed(vec![iso]));
+                meta.set_tag(ExifTag::RecommendedExposureIndex(vec![iso]));
+            }
+        }
+    }
+
+    if changed(|f| &f.f_number) {
+        set_or_remove_rational(&mut meta, fields.f_number.trim(), ExifTag::FNumber)?;
+    }
+    if changed(|f| &f.exposure_time) {
+        set_exposure(&mut meta, fields.exposure_time.trim())?;
+    }
+    if changed(|f| &f.focal_length) {
+        set_or_remove_rational(&mut meta, fields.focal_length.trim(), ExifTag::FocalLength)?;
+    }
+
+    if changed(|f| &f.focal_length_35mm) {
+        if fields.focal_length_35mm.trim().is_empty() {
+            meta.remove_tag(ExifTag::FocalLengthIn35mmFormat(Vec::new()));
+        } else {
+            let value: u16 = fields
+                .focal_length_35mm
+                .trim()
+                .parse()
+                .map_err(|_| "35mm 等效焦距必须是整数".to_string())?;
+            meta.set_tag(ExifTag::FocalLengthIn35mmFormat(vec![value]));
+        }
+    }
+
+    if baseline.is_none_or(|orig| fields.orientation != orig.orientation) {
+        if fields.orientation == 0 {
+            meta.remove_tag(ExifTag::Orientation(Vec::new()));
+        } else {
+            meta.set_tag(ExifTag::Orientation(vec![fields.orientation]));
+        }
+    }
+
+    let gps_changed = baseline.is_none_or(|orig| {
+        fields.gps_latitude != orig.gps_latitude
+            || fields.gps_longitude != orig.gps_longitude
+            || fields.gps_altitude != orig.gps_altitude
+    });
+    if gps_changed {
+        set_gps(
+            &mut meta,
+            fields.gps_latitude.trim(),
+            fields.gps_longitude.trim(),
+            fields.gps_altitude.trim(),
+        )?;
+    }
+
+    preserve_lens_and_drop_unsafe_makernote(path, &mut meta, !lens_model_changed);
+    finalize_and_write_metadata(path, file_bytes, file_ext, &meta, make_backup, false)
+}
+
+/// 真正全量隐私脱敏：清除 EXIF/GPS/MakerNote/IFD1 缩略图/序列号/时间/XMP/IPTC/COM/PNG 文本块，
+/// 仅保留渲染必需的方向、尺寸、分辨率、色彩空间与 ICC Profile，并原子写回。
+pub fn strip_all_privacy(path: &Path, make_backup: bool) -> Result<SaveOutcome, String> {
+    let mut file_bytes = fs::read(path).map_err(|e| format!("无法读取原文件：{e}"))?;
+    let (old_meta, file_ext) = load_metadata_from_bytes(path, &file_bytes).unwrap_or_else(|_| {
+        (
+            Metadata::new(),
+            detect_file_extension(path, &file_bytes).unwrap_or(FileExtension::JPEG),
+        )
+    });
+
+    let mut clean_meta = Metadata::new();
+    for tag in [
+        ExifTag::Orientation(Vec::new()),
+        ExifTag::ColorSpace(Vec::new()),
+        ExifTag::ExifImageWidth(Vec::new()),
+        ExifTag::ExifImageHeight(Vec::new()),
+        ExifTag::XResolution(Vec::new()),
+        ExifTag::YResolution(Vec::new()),
+        ExifTag::ResolutionUnit(Vec::new()),
+    ] {
+        if let Some(val) = old_meta.get_tag(&tag).next().cloned() {
+            clean_meta.set_tag(val);
+        }
+    }
+    // Fallback to kamadak-exif for Orientation when an earlier APP1 (e.g. XMP) hid EXIF from little_exif.
+    if clean_meta
+        .get_tag(&ExifTag::Orientation(Vec::new()))
+        .next()
+        .is_none()
+        && let Ok(exif) = read_exif(path)
+        && let Some(orient) = find_uint(&exif, Tag::Orientation).filter(|v| (1..=8).contains(v))
+    {
+        clean_meta.set_tag(ExifTag::Orientation(vec![orient as u16]));
+    }
+
+    match file_ext {
+        FileExtension::JPEG => {
+            file_bytes = strip_jpeg_metadata_segments(&file_bytes)?;
+        }
+        FileExtension::PNG { .. } => {
+            file_bytes = strip_png_metadata_chunks(&file_bytes)?;
+        }
+        other => {
+            let _ = Metadata::clear_metadata(&mut file_bytes, other);
+        }
+    }
+
+    finalize_and_write_metadata(path, file_bytes, file_ext, &clean_meta, make_backup, true)
+}
+
+fn strip_jpeg_metadata_segments(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return Err("不是有效的 JPEG 文件".to_string());
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&bytes[..2]);
+    let mut pos = 2usize;
+    while pos < bytes.len() {
+        if bytes[pos] != 0xFF {
+            out.extend_from_slice(&bytes[pos..]);
+            break;
+        }
+        let mut marker_pos = pos;
+        while marker_pos < bytes.len() && bytes[marker_pos] == 0xFF {
+            marker_pos += 1;
+        }
+        if marker_pos >= bytes.len() {
+            out.extend_from_slice(&bytes[pos..]);
+            break;
+        }
+        let marker = bytes[marker_pos];
+        // Start of Scan / End of Image: copy rest verbatim.
+        if marker == 0xDA || marker == 0xD9 {
+            out.extend_from_slice(&bytes[pos..]);
+            break;
+        }
+        // Standalone markers (TEM, RST0..7, SOI)
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            out.extend_from_slice(&bytes[pos..=marker_pos]);
+            pos = marker_pos + 1;
+            continue;
+        }
+        if marker_pos + 2 >= bytes.len() {
+            out.extend_from_slice(&bytes[pos..]);
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[marker_pos + 1], bytes[marker_pos + 2]]) as usize;
+        let seg_end = marker_pos + 1 + seg_len;
+        if seg_len < 2 || seg_end > bytes.len() {
+            out.extend_from_slice(&bytes[pos..]);
+            break;
+        }
+        // Strip APP1 (EXIF/XMP), APP12 (Ducky/Photoshop), APP13 (IPTC/IRB), COM (0xFE).
+        // Preserve APP0 (JFIF), APP2 (ICC_PROFILE), DQT, DHT, SOF*, DRI, etc.
+        let strip = matches!(marker, 0xE1 | 0xEC | 0xED | 0xFE);
+        if !strip {
+            out.extend_from_slice(&bytes[pos..seg_end]);
+        }
+        pos = seg_end;
+    }
+    Ok(out)
+}
+
+fn strip_png_metadata_chunks(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    const PNG_SIG: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.len() < 8 || bytes[..8] != PNG_SIG {
+        return Err("不是有效的 PNG 文件".to_string());
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&PNG_SIG);
+    let mut pos = 8usize;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let chunk_type = &bytes[pos + 4..pos + 8];
+        let Some(end) = pos.checked_add(12 + len) else {
+            return Err("PNG 块长度溢出".to_string());
+        };
+        if end > bytes.len() {
+            return Err("PNG 文件已截断".to_string());
+        }
+        let strip = matches!(chunk_type, b"eXIf" | b"tEXt" | b"iTXt" | b"zTXt");
+        if !strip {
+            out.extend_from_slice(&bytes[pos..end]);
+        }
+        pos = end;
+        if chunk_type == b"IEND" {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 fn validate_fields(fields: &EditFields) -> Result<(), String> {
@@ -857,26 +1302,26 @@ fn validate_fields(fields: &EditFields) -> Result<(), String> {
         fields
             .iso
             .trim()
-            .parse::<u16>()
-            .map_err(|_| "ISO 必须是 0–65535 的整数".to_string())?;
+            .parse::<u32>()
+            .map_err(|_| "ISO 必须是正整数".to_string())?;
     }
     if !fields.f_number.trim().is_empty() {
         let v = parse_number(fields.f_number.trim().trim_start_matches("f/"))
             .map_err(|_| "光圈必须是有效数字".to_string())?;
-        if !(0.0..=128.0).contains(&v) {
+        if !v.is_finite() || !(0.0..=128.0).contains(&v) {
             return Err("光圈值应在 0–128 之间".to_string());
         }
     }
     if !fields.exposure_time.trim().is_empty() {
         let v = parse_exposure(fields.exposure_time.trim())?;
-        if v <= 0.0 {
+        if !v.is_finite() || v <= 0.0 {
             return Err("快门速度必须大于 0".to_string());
         }
     }
     if !fields.focal_length.trim().is_empty() {
         let v = parse_number(fields.focal_length.trim())
             .map_err(|_| "焦距必须是有效数字".to_string())?;
-        if !(0.0..=10000.0).contains(&v) {
+        if !v.is_finite() || !(0.0..=10000.0).contains(&v) {
             return Err("焦距超出合理范围".to_string());
         }
     }
@@ -902,15 +1347,19 @@ fn validate_fields(fields: &EditFields) -> Result<(), String> {
     if !lat.is_empty() {
         let lat_value = parse_number(lat).map_err(|_| "纬度必须是十进制数字".to_string())?;
         let lon_value = parse_number(lon).map_err(|_| "经度必须是十进制数字".to_string())?;
-        if !(-90.0..=90.0).contains(&lat_value) {
+        if !lat_value.is_finite() || !(-90.0..=90.0).contains(&lat_value) {
             return Err("纬度应在 -90 到 90 之间".to_string());
         }
-        if !(-180.0..=180.0).contains(&lon_value) {
+        if !lon_value.is_finite() || !(-180.0..=180.0).contains(&lon_value) {
             return Err("经度应在 -180 到 180 之间".to_string());
         }
     }
     if !fields.gps_altitude.trim().is_empty() {
-        parse_number(fields.gps_altitude.trim()).map_err(|_| "海拔必须是有效数字".to_string())?;
+        let alt = parse_number(fields.gps_altitude.trim())
+            .map_err(|_| "海拔必须是有效数字".to_string())?;
+        if !alt.is_finite() {
+            return Err("海拔必须是有效数字".to_string());
+        }
     }
     Ok(())
 }
@@ -936,12 +1385,35 @@ fn string_tag(meta: &Metadata, tag: &ExifTag) -> String {
 fn user_comment_tag(meta: &Metadata) -> String {
     match meta.get_tag(&ExifTag::UserComment(Vec::new())).next() {
         Some(ExifTag::UserComment(raw)) => {
-            let body =
-                if raw.len() > 8 && (&raw[..8] == b"ASCII\0\0\0" || &raw[..8] == b"UNICODE\0") {
-                    &raw[8..]
+            if raw.len() >= 8 && &raw[..8] == b"UNICODE\0" {
+                let body = &raw[8..];
+                let (slice, big_endian) = if body.starts_with(&[0xFE, 0xFF]) {
+                    (&body[2..], true)
+                } else if body.starts_with(&[0xFF, 0xFE]) {
+                    (&body[2..], false)
                 } else {
-                    raw.as_slice()
+                    (body, meta.get_endian() == Endian::Big)
                 };
+                let units: Vec<u16> = slice
+                    .chunks_exact(2)
+                    .map(|c| {
+                        if big_endian {
+                            u16::from_be_bytes([c[0], c[1]])
+                        } else {
+                            u16::from_le_bytes([c[0], c[1]])
+                        }
+                    })
+                    .collect();
+                return String::from_utf16_lossy(&units)
+                    .trim_matches('\0')
+                    .trim()
+                    .to_string();
+            }
+            let body = if raw.len() >= 8 && &raw[..8] == b"ASCII\0\0\0" {
+                &raw[8..]
+            } else {
+                raw.as_slice()
+            };
             String::from_utf8_lossy(body)
                 .trim_matches('\0')
                 .trim()
@@ -956,6 +1428,13 @@ fn u16_tag(meta: &Metadata, tag: &ExifTag) -> Option<Vec<u16>> {
         Some(ExifTag::ISO(v))
         | Some(ExifTag::Orientation(v))
         | Some(ExifTag::FocalLengthIn35mmFormat(v)) => Some(v.clone()),
+        _ => None,
+    }
+}
+
+fn u32_tag(meta: &Metadata, tag: &ExifTag) -> Option<Vec<u32>> {
+    match meta.get_tag(tag).next() {
+        Some(ExifTag::ISOSpeed(v)) | Some(ExifTag::RecommendedExposureIndex(v)) => Some(v.clone()),
         _ => None,
     }
 }
@@ -1024,7 +1503,7 @@ fn parse_exposure(value: &str) -> Result<f64, String> {
             .trim()
             .parse()
             .map_err(|_| "快门速度格式应为 1/125 或秒数".to_string())?;
-        if denom == 0.0 || num <= 0.0 {
+        if !num.is_finite() || !denom.is_finite() || denom <= 0.0 || num <= 0.0 {
             return Err("快门速度必须大于 0".to_string());
         }
         Ok(num / denom)
@@ -1034,7 +1513,7 @@ fn parse_exposure(value: &str) -> Result<f64, String> {
             .trim()
             .parse()
             .map_err(|_| "快门速度格式应为 1/125 或秒数".to_string())?;
-        if seconds <= 0.0 {
+        if !seconds.is_finite() || seconds <= 0.0 {
             return Err("快门速度必须大于 0".to_string());
         }
         Ok(seconds)
@@ -1045,10 +1524,17 @@ fn parse_number(value: &str) -> Result<f64, std::num::ParseFloatError> {
     value.trim().parse()
 }
 
-fn dms_to_decimal(values: &[uR64]) -> f64 {
-    f64::from(values[0].clone())
+fn dms_to_decimal(values: &[uR64]) -> Option<f64> {
+    if values[0].nominator == 0 && values[0].denominator == 0 {
+        return None;
+    }
+    if values[0].denominator == 0 || values[1].denominator == 0 || values[2].denominator == 0 {
+        return None;
+    }
+    let val = f64::from(values[0].clone())
         + f64::from(values[1].clone()) / 60.0
-        + f64::from(values[2].clone()) / 3600.0
+        + f64::from(values[2].clone()) / 3600.0;
+    val.is_finite().then_some(val)
 }
 
 fn decimal_to_dms(value: f64) -> Vec<uR64> {
@@ -1066,10 +1552,38 @@ fn decimal_to_dms(value: f64) -> Vec<uR64> {
 
 fn set_gps(meta: &mut Metadata, lat: &str, lon: &str, altitude: &str) -> Result<(), String> {
     if lat.is_empty() && lon.is_empty() {
-        meta.remove_tag(ExifTag::GPSLatitude(Vec::new()));
-        meta.remove_tag(ExifTag::GPSLatitudeRef(String::new()));
-        meta.remove_tag(ExifTag::GPSLongitude(Vec::new()));
-        meta.remove_tag(ExifTag::GPSLongitudeRef(String::new()));
+        let gps_tags: Vec<u16> = meta
+            .get_ifd(ExifTagGroup::GPS, 0)
+            .map(|ifd| ifd.get_tags().iter().map(ExifTag::as_u16).collect())
+            .unwrap_or_default();
+        for hex in gps_tags {
+            meta.remove_tag_by_hex_group(hex, ExifTagGroup::GPS);
+        }
+        // Explicitly remove altitude/position tags in case multiple GPS IFDs exist.
+        for tag in [
+            ExifTag::GPSVersionID(Vec::new()),
+            ExifTag::GPSLatitude(Vec::new()),
+            ExifTag::GPSLatitudeRef(String::new()),
+            ExifTag::GPSLongitude(Vec::new()),
+            ExifTag::GPSLongitudeRef(String::new()),
+            ExifTag::GPSAltitude(Vec::new()),
+            ExifTag::GPSAltitudeRef(Vec::new()),
+            ExifTag::GPSTimeStamp(Vec::new()),
+            ExifTag::GPSDateStamp(String::new()),
+            ExifTag::GPSImgDirection(Vec::new()),
+            ExifTag::GPSImgDirectionRef(String::new()),
+            ExifTag::GPSDestLatitude(Vec::new()),
+            ExifTag::GPSDestLatitudeRef(String::new()),
+            ExifTag::GPSDestLongitude(Vec::new()),
+            ExifTag::GPSDestLongitudeRef(String::new()),
+            ExifTag::GPSAreaInformation(Vec::new()),
+            ExifTag::GPSProcessingMethod(Vec::new()),
+            ExifTag::GPSSpeed(Vec::new()),
+            ExifTag::GPSSpeedRef(String::new()),
+        ] {
+            meta.remove_tag(tag);
+        }
+        meta.remove_tag(ExifTag::GPSInfo(Vec::new()));
     } else {
         let lat_value: f64 = parse_number(lat).map_err(|_| "纬度格式无效".to_string())?;
         let lon_value: f64 = parse_number(lon).map_err(|_| "经度格式无效".to_string())?;
@@ -1468,6 +1982,77 @@ mod tests {
         let (placeholder_info, error) = read_image_info(&placeholder_path);
         assert!(error.is_none(), "error = {error:?}");
         assert_eq!(placeholder_info.lens, None);
+    }
+
+    #[test]
+    fn preserves_exposure_and_aperture_precision_and_strips_privacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sample_jpeg(dir.path());
+        let mut fields = full_fields();
+        fields.exposure_time = "0.8".into();
+        fields.f_number = "0.95".into();
+        fields.user_comment = "白露测试".into();
+        save_edits(&path, &fields, false).unwrap();
+
+        let loaded = read_editable(&path).unwrap();
+        assert_eq!(loaded.exposure_time, "0.8");
+        assert_eq!(loaded.f_number, "0.95");
+        assert_eq!(loaded.user_comment, "白露测试");
+
+        // Unrelated edit with baseline must leave exposure/aperture untouched.
+        let mut edited = loaded.clone();
+        edited.artist = "Xi".into();
+        save_edits_with_baseline(&path, &edited, Some(&loaded), false).unwrap();
+        let after = read_editable(&path).unwrap();
+        assert_eq!(after.artist, "Xi");
+        assert_eq!(after.exposure_time, "0.8");
+        assert_eq!(after.f_number, "0.95");
+        assert_eq!(after.user_comment, "白露测试");
+
+        // Inject synthetic XMP APP1 + COM segment and verify strip_all_privacy wipes them
+        // while keeping Orientation and no trailing bytes after EOI.
+        let raw = fs::read(&path).unwrap();
+        let xmp = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta>gps:31.23</x:xmpmeta>";
+        let com = b"secret comment";
+        let mut polluted = Vec::new();
+        polluted.extend_from_slice(&raw[..2]);
+        polluted.extend_from_slice(&[0xFF, 0xE1]);
+        polluted.extend_from_slice(&((xmp.len() + 2) as u16).to_be_bytes());
+        polluted.extend_from_slice(xmp);
+        polluted.extend_from_slice(&[0xFF, 0xFE]);
+        polluted.extend_from_slice(&((com.len() + 2) as u16).to_be_bytes());
+        polluted.extend_from_slice(com);
+        polluted.extend_from_slice(&raw[2..]);
+        fs::write(&path, &polluted).unwrap();
+
+        strip_all_privacy(&path, false).unwrap();
+        let cleaned_bytes = fs::read(&path).unwrap();
+        assert!(!cleaned_bytes.windows(10).any(|w| w == b"x:xmpmeta>"));
+        assert!(!cleaned_bytes.windows(14).any(|w| w == b"secret comment"));
+        assert!(cleaned_bytes.len() < polluted.len());
+        assert_eq!(&cleaned_bytes[cleaned_bytes.len() - 2..], &[0xFF, 0xD9]);
+        let scrubbed = read_editable(&path).unwrap();
+        assert!(scrubbed.artist.is_empty());
+        assert!(scrubbed.make.is_empty());
+        assert!(scrubbed.gps_latitude.is_empty());
+        assert_eq!(scrubbed.orientation, 6);
+    }
+
+    #[test]
+    fn rejects_nan_and_negative_denom_in_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sample_jpeg(dir.path());
+        let mut fields = full_fields();
+        fields.exposure_time = "1/-125".into();
+        assert!(save_edits(&path, &fields, false).is_err());
+
+        let mut fields = full_fields();
+        fields.gps_altitude = "NaN".into();
+        assert!(save_edits(&path, &fields, false).is_err());
+
+        let mut fields = full_fields();
+        fields.f_number = "inf".into();
+        assert!(save_edits(&path, &fields, false).is_err());
     }
 
     #[test]

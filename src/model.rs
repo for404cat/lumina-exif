@@ -61,20 +61,87 @@ impl Default for ImageInfo {
     }
 }
 
-impl ImageInfo {
-    pub fn camera_label(&self) -> Option<String> {
-        match (&self.make, &self.model) {
-            (Some(make), Some(model)) => {
-                if model.to_lowercase().contains(&make.to_lowercase()) {
-                    Some(model.clone())
-                } else {
-                    Some(format!("{make} {model}"))
+fn format_camera_label(make: Option<&str>, model: Option<&str>) -> Option<String> {
+    match (
+        make.map(str::trim).filter(|s| !s.is_empty()),
+        model.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(make), Some(model)) => {
+            let make_lower = make.to_ascii_lowercase();
+            let model_lower = model.to_ascii_lowercase();
+            if model_lower.contains(&make_lower) {
+                return Some(model.to_string());
+            }
+            let short_make = strip_corporate_suffix(make);
+            let short_lower = short_make.to_ascii_lowercase();
+            if !short_lower.is_empty() && model_lower.starts_with(&short_lower) {
+                return Some(model.to_string());
+            }
+            let first_make = short_make
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let first_model = model
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !first_make.is_empty() && first_make == first_model {
+                return Some(model.to_string());
+            }
+            Some(format!("{short_make} {model}"))
+        }
+        (Some(make), None) => Some(strip_corporate_suffix(make).to_string()),
+        (None, Some(model)) => Some(model.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn strip_corporate_suffix(make: &str) -> &str {
+    let mut s = make.trim();
+    const SUFFIXES: &[&str] = &[
+        "imaging company, ltd.",
+        "imaging company ltd.",
+        "imaging corporation",
+        "imaging corp.",
+        "imaging corp",
+        "corporation",
+        "camera ag",
+        "co., ltd.",
+        "co.,ltd.",
+        "co. ltd.",
+        "corp.",
+        "corp",
+        "inc.",
+        "inc",
+        "ltd.",
+        "ltd",
+    ];
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let mut trimmed = false;
+        for suffix in SUFFIXES {
+            if lower.ends_with(suffix) && s.len() > suffix.len() {
+                let candidate = s[..s.len() - suffix.len()]
+                    .trim_end_matches(|c: char| c.is_whitespace() || c == ',');
+                if !candidate.is_empty() {
+                    s = candidate;
+                    trimmed = true;
+                    break;
                 }
             }
-            (Some(make), None) => Some(make.clone()),
-            (None, Some(model)) => Some(model.clone()),
-            (None, None) => None,
         }
+        if !trimmed {
+            break;
+        }
+    }
+    s
+}
+
+impl ImageInfo {
+    pub fn camera_label(&self) -> Option<String> {
+        format_camera_label(self.make.as_deref(), self.model.as_deref())
     }
 
     pub fn exposure_label(&self) -> Option<String> {
@@ -125,18 +192,7 @@ impl VideoInfo {
     }
 
     pub fn camera_label(&self) -> Option<String> {
-        match (&self.make, &self.model) {
-            (Some(make), Some(model)) => {
-                if model.to_lowercase().contains(&make.to_lowercase()) {
-                    Some(model.clone())
-                } else {
-                    Some(format!("{make} {model}"))
-                }
-            }
-            (Some(make), None) => Some(make.clone()),
-            (None, Some(model)) => Some(model.clone()),
-            (None, None) => None,
-        }
+        format_camera_label(self.make.as_deref(), self.model.as_deref())
     }
 }
 
@@ -173,7 +229,7 @@ impl MediaEntry {
             MediaKind::Image => {
                 let info = self.image.as_ref()?;
                 match (info.width, info.height) {
-                    (Some(w), Some(h)) => Some(format!("{w}×{h}")),
+                    (Some(w), Some(h)) if w > 0 && h > 0 => Some(format!("{w}×{h}")),
                     _ => None,
                 }
             }
@@ -299,11 +355,26 @@ pub fn kind_for_extension(ext: &str) -> Option<MediaKind> {
 
 /// Stable, filesystem-safe cache key for a path without exposing it in JSON keys.
 pub fn path_key(path: &Path) -> String {
-    let bytes = path.as_os_str().as_encoded_bytes();
+    hex_encode_bytes(path.as_os_str().as_encoded_bytes())
+}
+
+/// Cross-platform normalized key (on Windows: `/` -> `\` and ASCII lowercase) for API/annotation matching.
+pub fn normalized_path_key(path: &Path) -> String {
+    if cfg!(windows) {
+        let mut norm = path.to_string_lossy().replace('/', "\\");
+        norm.make_ascii_lowercase();
+        hex_encode_bytes(norm.as_bytes())
+    } else {
+        path_key(path)
+    }
+}
+
+fn hex_encode_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut key = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write;
-        let _ = write!(key, "{byte:02x}");
+    for &byte in bytes {
+        key.push(HEX[(byte >> 4) as usize] as char);
+        key.push(HEX[(byte & 0x0f) as usize] as char);
     }
     key
 }
@@ -428,6 +499,30 @@ mod tests {
         assert_eq!(
             format_friendly_datetime(&value),
             "2026.07.22（星期三）23:33"
+        );
+    }
+
+    #[test]
+    fn deduplicates_corporate_camera_labels() {
+        assert_eq!(
+            format_camera_label(Some("NIKON CORPORATION"), Some("NIKON Z 8")).as_deref(),
+            Some("NIKON Z 8")
+        );
+        assert_eq!(
+            format_camera_label(Some("LEICA CAMERA AG"), Some("LEICA Q3")).as_deref(),
+            Some("LEICA Q3")
+        );
+        assert_eq!(
+            format_camera_label(Some("Canon Inc."), Some("Canon EOS R5")).as_deref(),
+            Some("Canon EOS R5")
+        );
+        assert_eq!(
+            format_camera_label(Some("OLYMPUS IMAGING CORP."), Some("E-M1")).as_deref(),
+            Some("OLYMPUS E-M1")
+        );
+        assert_eq!(
+            format_camera_label(Some("Panasonic"), Some("DC-S1")).as_deref(),
+            Some("Panasonic DC-S1")
         );
     }
 }

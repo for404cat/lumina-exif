@@ -89,6 +89,10 @@ impl CacheStore {
     }
 
     pub fn clear_files(&self) {
+        let mut index = self
+            .index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for entry in WalkDir::new(&self.thumbs)
             .into_iter()
             .filter_map(Result::ok)
@@ -104,10 +108,6 @@ impl CacheStore {
                 let _ = fs::remove_file(path);
             }
         }
-        let mut index = self
-            .index
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *index = CacheIndex::default();
     }
 

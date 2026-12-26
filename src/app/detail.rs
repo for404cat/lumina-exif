@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use eframe::egui::{
     self, Align, Align2, Button, Color32, ComboBox, FontId, Frame, Label, Layout, Margin, Rect,
     RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
@@ -14,17 +12,16 @@ use crate::model::{
     is_writable_extension, known_camera_brand, trim_float,
 };
 use crate::platform;
-use crate::scan;
 use crate::widgets;
 
 use super::helpers::{
-    HoverTipExt, build_info_text, collapsed_summary, datetime_field, export_manifest_csv,
-    export_manifest_json, field_label, friendly_media_error, info_row, is_raw_label, labeled_field,
-    orientation_label, orientation_options, show_details_pending, show_summary_line,
-    show_video_placeholder, tab_button, unit_field, warning_card,
+    HoverTipExt, build_info_text, collapsed_summary, datetime_field, field_label,
+    friendly_media_error, info_row, is_raw_label, labeled_field, orientation_label,
+    orientation_options, show_details_pending, show_summary_line, show_video_placeholder,
+    tab_button, tab_button_enabled, unit_field, warning_card,
 };
 use super::tab::{DeleteRequest, DetailTab, FolderTab, LightboxState};
-use super::{ExifStudioApp, ToastKind, WatermarkDialog};
+use super::{ExifStudioApp, PendingBatchExif, ToastKind};
 
 impl ExifStudioApp {
     pub(super) fn show_detail_header(
@@ -328,24 +325,11 @@ impl ExifStudioApp {
                 next_tab = DetailTab::Info;
             }
             if entry.kind == MediaKind::Image {
-                let response = ui.add_enabled(
+                let response = tab_button_enabled(
+                    ui,
+                    i18n::tr("编辑 EXIF", "Edit EXIF"),
+                    tab.detail_tab == DetailTab::Edit,
                     writable,
-                    Button::new(
-                        RichText::new(i18n::tr("编辑 EXIF", "Edit EXIF"))
-                            .size(12.5)
-                            .color(if tab.detail_tab == DetailTab::Edit {
-                                p.ice
-                            } else {
-                                p.muted
-                            }),
-                    )
-                    .frame(tab.detail_tab == DetailTab::Edit)
-                    .fill(if tab.detail_tab == DetailTab::Edit {
-                        p.surface_soft
-                    } else {
-                        Color32::TRANSPARENT
-                    })
-                    .corner_radius(8),
                 );
                 if response.clicked() {
                     next_tab = DetailTab::Edit;
@@ -393,14 +377,13 @@ impl ExifStudioApp {
 
     pub(super) fn show_info_tab(&mut self, ui: &mut Ui, tab: &mut FolderTab, entry: &MediaEntry) {
         let p = widgets::palette(ui);
-        let Some(details) = tab.details.as_ref() else {
+        if tab.details.is_none() {
             show_details_pending(ui, tab.details_request.is_some());
             return;
-        };
+        }
         let show_raw = self.settings.show_raw_tags;
         let mut copy = false;
-        let mut watermark = false;
-        let mut open_frame = false;
+        let mut copy_gps = false;
         let mut extract_template = false;
         widgets::split_row(
             ui,
@@ -410,39 +393,20 @@ impl ExifStudioApp {
                 if widgets::btn_ghost(ui, i18n::tr("复制全部", "Copy All")).clicked() {
                     copy = true;
                 }
-                if entry.kind == MediaKind::Image {
-                    if widgets::btn_ghost(ui, i18n::tr("隐写水印", "Watermark"))
-                        .hover_tip(i18n::tr(
-                            "写入或识别不可见水印",
-                            "Embed or detect invisible LSB watermark",
-                        ))
-                        .clicked()
-                    {
-                        watermark = true;
-                    }
-                    if widgets::btn_tinted(ui, i18n::tr("画框水印", "Frame"), p.amber)
-                        .hover_tip(i18n::tr(
-                            "读取 EXIF 自动生成自定义商标参数画框（支持明暗双水印）",
-                            "Generate EXIF parameter frame with custom brand/private logos",
-                        ))
-                        .clicked()
-                    {
-                        open_frame = true;
-                    }
-                    if is_writable_extension(&entry.ext)
-                        && widgets::btn_tinted(
-                            ui,
-                            i18n::tr("提取为批量模板", "Use as Batch Template"),
-                            p.ice,
-                        )
-                        .hover_tip(i18n::tr(
-                            "把当前照片的相机、镜头、焦段、GPS 与署名装填到批量工作台，方便同步给其他照片",
-                            "Load this photo's camera, lens, focal length, GPS, and credits into the batch workbench",
-                        ))
-                        .clicked()
-                    {
-                        extract_template = true;
-                    }
+                if entry.kind == MediaKind::Image
+                    && is_writable_extension(&entry.ext)
+                    && widgets::btn_tinted(
+                        ui,
+                        i18n::tr("提取为批量模板", "Use as Batch Template"),
+                        p.ice,
+                    )
+                    .hover_tip(i18n::tr(
+                        "把当前照片的相机、镜头、焦段、GPS 与署名装填到批量工作台，方便同步给其他照片",
+                        "Load this photo's camera, lens, focal length, GPS, and credits into the batch workbench",
+                    ))
+                    .clicked()
+                {
+                    extract_template = true;
                 }
             },
             |ui| {
@@ -460,11 +424,6 @@ impl ExifStudioApp {
         ui.add_space(6.0);
         widgets::card(ui, |ui| {
             info_row(ui, i18n::tr("文件名", "Filename"), &entry.name);
-            info_row(
-                ui,
-                i18n::tr("路径", "Path"),
-                &entry.path.display().to_string(),
-            );
             info_row(
                 ui,
                 i18n::tr("类型", "Type"),
@@ -516,6 +475,24 @@ impl ExifStudioApp {
             }
         });
 
+        let entry_gps = match entry.kind {
+            MediaKind::Image => entry.image.as_ref().and_then(|info| info.gps),
+            MediaKind::Video => entry.video.as_ref().and_then(|info| info.gps),
+        }
+        .filter(|(lat, lon)| {
+            lat.is_finite()
+                && lon.is_finite()
+                && (-90.0..=90.0).contains(lat)
+                && (-180.0..=180.0).contains(lon)
+        });
+        let mut info_map = std::mem::take(&mut tab.info_map);
+        info_map.sync_external_coord(entry_gps, self.settings.theme);
+        let mut map_rendered = false;
+
+        let Some(details) = tab.details.as_ref() else {
+            tab.info_map = info_map;
+            return;
+        };
         if let Some(error) = &details.exif_error {
             ui.add_space(10.0);
             warning_card(
@@ -533,7 +510,8 @@ impl ExifStudioApp {
             );
         }
 
-        if details.groups.is_empty() {
+        let has_location_group = details.groups.iter().any(|g| g.name == "位置信息");
+        if details.groups.is_empty() && entry_gps.is_none() {
             ui.add_space(10.0);
             widgets::card(ui, |ui| {
                 widgets::empty_hint(
@@ -590,6 +568,35 @@ impl ExifStudioApp {
                             );
                             shown += 1;
                         }
+                        if group.name == "位置信息" && entry_gps.is_some() {
+                            ui.add_space(8.0);
+                            widgets::split_row(
+                                ui,
+                                24.0,
+                                |ui| {
+                                    if widgets::btn_ghost(ui, i18n::tr("复制坐标", "Copy Coords"))
+                                        .clicked()
+                                    {
+                                        copy_gps = true;
+                                    }
+                                },
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(i18n::tr("地图预览", "Map Preview"))
+                                            .size(11.5)
+                                            .color(p.coffee),
+                                    );
+                                },
+                            );
+                            ui.add_space(4.0);
+                            map_picker::render_readonly_map(
+                                ui,
+                                &mut self.map_service,
+                                &mut info_map,
+                                210.0,
+                            );
+                            map_rendered = true;
+                        }
                     }
                 });
                 if toggle {
@@ -597,6 +604,73 @@ impl ExifStudioApp {
                         self.collapsed.remove(&group.name);
                     } else {
                         self.collapsed.insert(group.name.clone());
+                    }
+                }
+            }
+
+            if let Some((lat, lon)) = entry_gps
+                && !has_location_group
+            {
+                ui.add_space(10.0);
+                let group_name = "位置信息";
+                let collapsed = self.collapsed.contains(group_name);
+                let mut toggle = false;
+                widgets::card(ui, |ui| {
+                    let count_text = if i18n::is_en() { "2 tags" } else { "2 项" };
+                    if widgets::collapsible_header(
+                        ui,
+                        i18n::translate_exif_group(group_name),
+                        count_text,
+                        collapsed,
+                    ) {
+                        toggle = true;
+                    }
+                    let lat_str = format!("{lat:.6}");
+                    let lon_str = format!("{lon:.6}");
+                    if collapsed {
+                        let summary = vec![
+                            (i18n::tr("纬度", "Latitude").to_string(), lat_str),
+                            (i18n::tr("经度", "Longitude").to_string(), lon_str),
+                        ];
+                        show_summary_line(ui, &summary);
+                    } else {
+                        info_row(ui, i18n::tr("纬度", "Latitude"), &lat_str);
+                        ui.add_space(1.5);
+                        info_row(ui, i18n::tr("经度", "Longitude"), &lon_str);
+                        ui.add_space(8.0);
+                        widgets::split_row(
+                            ui,
+                            24.0,
+                            |ui| {
+                                if widgets::btn_ghost(ui, i18n::tr("复制坐标", "Copy Coords"))
+                                    .clicked()
+                                {
+                                    copy_gps = true;
+                                }
+                            },
+                            |ui| {
+                                ui.label(
+                                    RichText::new(i18n::tr("地图预览", "Map Preview"))
+                                        .size(11.5)
+                                        .color(p.coffee),
+                                );
+                            },
+                        );
+                        ui.add_space(4.0);
+                        map_picker::render_readonly_map(
+                            ui,
+                            &mut self.map_service,
+                            &mut info_map,
+                            210.0,
+                        );
+                        map_rendered = true;
+                    }
+                });
+                if toggle {
+                    if collapsed {
+                        self.collapsed.remove(group_name);
+                    } else {
+                        self.collapsed.insert(group_name.to_string());
                     }
                 }
             }
@@ -610,15 +684,17 @@ impl ExifStudioApp {
                 i18n::tr("已复制全部元数据", "Metadata copied to clipboard"),
             );
         }
-        if watermark {
-            self.watermark_dialog = Some(WatermarkDialog::new(
-                tab.id,
-                entry.path.clone(),
-                self.settings.watermark_folder.clone(),
-            ));
+        if !map_rendered {
+            info_map.wheel_armed = false;
+            info_map.hover_entered_at = None;
         }
-        if open_frame {
-            self.open_frame_dialog(tab, vec![entry.path.clone()]);
+        tab.info_map = info_map;
+        if copy_gps && let Some((lat, lon)) = entry_gps {
+            ui.ctx().copy_text(format!("{lat:.6}, {lon:.6}"));
+            self.set_toast(
+                ToastKind::Success,
+                i18n::tr("已复制 GPS 坐标", "GPS coordinates copied"),
+            );
         }
         if extract_template {
             match exif_io::read_editable(&entry.path) {
@@ -1143,7 +1219,7 @@ impl ExifStudioApp {
         if backup != self.settings.backup {
             self.settings.backup = backup;
             self.settings_draft.backup = backup;
-            self.settings.save();
+            self.save_settings();
         }
         if save_clicked {
             if let Some(details) = tab.details.as_mut() {
@@ -1793,7 +1869,7 @@ impl ExifStudioApp {
         if backup != self.settings.backup {
             self.settings.backup = backup;
             self.settings_draft.backup = backup;
-            self.settings.save();
+            self.save_settings();
         }
         if request_delete && total_count > 0 {
             let paths = tab.selected_paths_vec();
@@ -1848,47 +1924,86 @@ impl ExifStudioApp {
                 .set_file_name(&default_name)
                 .save_file()
             {
-                let refs: Vec<&MediaEntry> = tab
+                let items: Vec<MediaEntry> = tab
                     .entries
                     .iter()
                     .filter(|e| tab.selected_set.contains(&e.path))
+                    .cloned()
                     .collect();
-                let res = if export_csv {
-                    export_manifest_csv(&refs, include_sha256, &output)
-                } else {
-                    export_manifest_json(&refs, include_sha256, &output)
-                };
-                match res {
-                    Ok(count) => self.set_toast(
-                        ToastKind::Success,
-                        if i18n::is_en() {
-                            format!("Exported {count} records to {}", output.display())
-                        } else {
-                            format!("已导出 {count} 条清单到 {}", output.display())
-                        },
-                    ),
-                    Err(err) => self.set_toast(ToastKind::Error, err),
-                }
+                self.start_manifest_export_task(items, include_sha256, export_csv, output);
             }
         }
         if quick_strip_privacy {
             let writable_paths = tab.selected_writable_paths();
-            let strip_draft = super::tab::BatchEditDraft {
-                strip_all_privacy: true,
-                ..Default::default()
-            };
-            self.execute_batch_exif(tab, &writable_paths, &strip_draft);
+            if !writable_paths.is_empty() {
+                let count = writable_paths.len();
+                self.pending_batch_exif = Some(PendingBatchExif {
+                    tab_id: tab.id,
+                    paths: writable_paths,
+                    draft: super::tab::BatchEditDraft {
+                        strip_all_privacy: true,
+                        ..Default::default()
+                    },
+                    summary_title: i18n::tr("确认批量全量隐私脱敏", "Confirm Full Privacy Scrub")
+                        .to_string(),
+                    summary_detail: if i18n::is_en() {
+                        format!(
+                            "Scrubs EXIF, GPS, MakerNote, serials, embedded thumbnails, XMP/IPTC/COM/PNG text from {count} photo(s) while preserving Orientation, ICC, and dimensions."
+                        )
+                    } else {
+                        format!(
+                            "将彻底清除 {count} 张照片的 EXIF、GPS、MakerNote、序列号、内嵌缩略图及 XMP/IPTC/COM/PNG 文本块，仅保留方向、ICC 与尺寸信息。"
+                        )
+                    },
+                });
+            }
         } else if quick_strip_gps {
             let writable_paths = tab.selected_writable_paths();
-            let strip_draft = super::tab::BatchEditDraft {
-                clear_gps: true,
-                ..Default::default()
-            };
-            self.execute_batch_exif(tab, &writable_paths, &strip_draft);
+            if !writable_paths.is_empty() {
+                let count = writable_paths.len();
+                self.pending_batch_exif = Some(PendingBatchExif {
+                    tab_id: tab.id,
+                    paths: writable_paths,
+                    draft: super::tab::BatchEditDraft {
+                        clear_gps: true,
+                        ..Default::default()
+                    },
+                    summary_title: i18n::tr("确认批量清除 GPS", "Confirm Batch GPS Strip")
+                        .to_string(),
+                    summary_detail: if i18n::is_en() {
+                        format!("Removes all GPS IFD tags from {count} photo(s).")
+                    } else {
+                        format!("将从 {count} 张照片中移除全部 GPS 定位标签。")
+                    },
+                });
+            }
         } else if apply_batch {
             let writable_paths = tab.selected_writable_paths();
-            let draft = tab.batch_draft.clone();
-            self.execute_batch_exif(tab, &writable_paths, &draft);
+            if !writable_paths.is_empty() {
+                let count = writable_paths.len();
+                let draft = tab.batch_draft.clone();
+                let summary_detail = if draft.strip_all_privacy {
+                    if i18n::is_en() {
+                        format!(
+                            "Full privacy scrub will run on {count} photo(s) (keeps Orientation, ICC, dimensions)."
+                        )
+                    } else {
+                        format!("将对 {count} 张照片执行全量隐私脱敏（保留方向、ICC 与尺寸）。")
+                    }
+                } else if i18n::is_en() {
+                    format!("Applies checked batch EXIF changes to {count} photo(s).")
+                } else {
+                    format!("将把已勾选的批量 EXIF 修改写入 {count} 张照片。")
+                };
+                self.pending_batch_exif = Some(PendingBatchExif {
+                    tab_id: tab.id,
+                    paths: writable_paths,
+                    draft,
+                    summary_title: i18n::tr("确认批量写入 EXIF", "Confirm Batch EXIF Write")
+                        .to_string(),
+                    summary_detail,
+                });
+            }
         }
         if open_batch_map {
             let batch_coord = match (
@@ -1929,119 +2044,6 @@ impl ExifStudioApp {
             } else {
                 tab.clear_selection();
             }
-        }
-    }
-
-    fn execute_batch_exif(
-        &mut self,
-        tab: &mut FolderTab,
-        paths: &[PathBuf],
-        draft: &super::tab::BatchEditDraft,
-    ) {
-        if paths.is_empty() {
-            return;
-        }
-        let started = std::time::Instant::now();
-        let make_backup = self.settings.backup;
-        // 发挥 Rust 原生多线程优势：按设置或 CPU 核心数并发读写 EXIF
-        let workers = if self.settings.batch_write_threads > 0 {
-            self.settings
-                .batch_write_threads
-                .clamp(1, 16)
-                .min(paths.len())
-                .max(1)
-        } else {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(8)
-                .min(paths.len())
-                .max(1)
-        };
-        let chunk_size = paths.len().div_ceil(workers);
-        let mut results: Vec<(PathBuf, Result<(), String>)> = Vec::with_capacity(paths.len());
-
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            for chunk in paths.chunks(chunk_size) {
-                handles.push(scope.spawn(move || {
-                    let mut local = Vec::with_capacity(chunk.len());
-                    for path in chunk {
-                        let outcome = exif_io::read_editable(path).and_then(|mut fields| {
-                            draft.apply_to(&mut fields);
-                            exif_io::save_edits(path, &fields, make_backup).map(|_| ())
-                        });
-                        local.push((path.clone(), outcome));
-                    }
-                    local
-                }));
-            }
-            for handle in handles {
-                if let Ok(local) = handle.join() {
-                    results.extend(local);
-                }
-            }
-        });
-
-        let mut ok_count = 0usize;
-        let mut fail_count = 0usize;
-        let mut last_error = None;
-        for (path, res) in results {
-            match res {
-                Ok(()) => {
-                    ok_count += 1;
-                    let old_entry = tab.entry_by_path(&path).cloned();
-                    self.meta_cache.forget(&path);
-                    let new_entry = scan::load_entry(&path, &self.meta_cache);
-                    if let Some(old) = &old_entry {
-                        self.invalidate_entry_visuals(old);
-                        tab.total_bytes = tab
-                            .total_bytes
-                            .saturating_sub(old.size)
-                            .saturating_add(new_entry.size);
-                    }
-                    if let Some(idx) = tab.entries.iter().position(|e| e.path == path) {
-                        tab.entries[idx] = new_entry;
-                    }
-                }
-                Err(err) => {
-                    fail_count += 1;
-                    last_error = Some(err);
-                }
-            }
-        }
-        self.meta_cache.save();
-        tab.entry_index_dirty = true;
-        tab.filter_dirty = true;
-        tab.stats_dirty = true;
-        tab.details = None;
-        tab.details_request = None;
-        self.api_dirty = true;
-
-        let elapsed = started.elapsed().as_secs_f32();
-        if fail_count == 0 {
-            self.set_toast(
-                ToastKind::Success,
-                if i18n::is_en() {
-                    format!("Updated {ok_count} photos in parallel ({elapsed:.2}s)")
-                } else {
-                    format!("多线程批量写入完成：已更新 {ok_count} 张图片（{elapsed:.2}s）")
-                },
-            );
-        } else {
-            let detail = last_error.unwrap_or_default();
-            self.set_toast(
-                ToastKind::Error,
-                if i18n::is_en() {
-                    format!(
-                        "Batch write finished: {ok_count} succeeded, {fail_count} failed ({elapsed:.2}s · {detail})"
-                    )
-                } else {
-                    format!(
-                        "批量写入完成：成功 {ok_count}，失败 {fail_count}（{elapsed:.2}s · {detail}）"
-                    )
-                },
-            );
         }
     }
 }

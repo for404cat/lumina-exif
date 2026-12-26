@@ -57,7 +57,7 @@ impl DuplicatesLayout {
     pub fn label(self) -> &'static str {
         match self {
             Self::Paged => i18n::tr("分页列表", "Paged"),
-            Self::Waterfall => i18n::tr("双列瀑布流", "Two-Column"),
+            Self::Waterfall => i18n::tr("瀑布流", "Waterfall"),
         }
     }
 }
@@ -203,15 +203,26 @@ impl Settings {
             return;
         };
         let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-        if fs::write(&temporary, json).is_err() {
+        let write_ok = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&temporary)?;
+            file.write_all(&json)?;
+            file.sync_all()
+        })();
+        if write_ok.is_err() {
+            let _ = fs::remove_file(&temporary);
             return;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600));
+        if fs::rename(&temporary, &path).is_err() {
+            let _ = fs::remove_file(&temporary);
         }
-        let _ = fs::rename(&temporary, &path);
     }
 
     pub fn cache_dir(&self) -> PathBuf {
@@ -282,10 +293,39 @@ fn normalize_compare_max_px(value: u32) -> u32 {
 
 fn sanitize_subfolder(raw: &str, fallback: &str) -> String {
     let folder = raw.trim();
-    if folder.is_empty()
+    let trimmed_end = folder.trim_end_matches(['.', ' ']);
+    let upper = trimmed_end.to_ascii_uppercase();
+    let reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if trimmed_end.is_empty()
         || folder == "."
         || folder == ".."
-        || folder.contains(['/', '\\', ':', '\0'])
+        || folder != trimmed_end
+        || reserved
+        || folder.contains(['/', '\\', ':', '\0', '<', '>', '"', '|', '?', '*'])
     {
         fallback.to_string()
     } else {

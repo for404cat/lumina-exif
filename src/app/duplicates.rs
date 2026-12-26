@@ -129,6 +129,25 @@ struct DuplicateActions {
 
 impl ExifStudioApp {
     pub(super) fn central_duplicates(&mut self, ui: &mut Ui, tab: &mut FolderTab) {
+        if let Some(report) = &tab.vision_report
+            && report.sensitivity != self.settings.duplicates_sensitivity
+        {
+            let sens = self.settings.duplicates_sensitivity;
+            tab.vision_report = Some(report.recluster(sens));
+            tab.favorites_dirty = true;
+            tab.filter_dirty = true;
+            tab.duplicate_focused = None;
+            tab.duplicate_compare = None;
+            tab.touch_duplicates();
+        }
+        let sort_choice = self.settings.duplicates_sort;
+        let kind_filter = tab.duplicate_kind_filter;
+        if tab.duplicate_order_revision != tab.duplicates_revision
+            || tab.duplicate_order_sort != sort_choice
+            || tab.duplicate_order_kind != kind_filter
+        {
+            rebuild_duplicate_view(tab, sort_choice, kind_filter);
+        }
         // 如果已进入沉浸式全幅画质对比工作台，则直接渲染对比工作台（非突脸弹窗！）
         if tab.duplicate_compare.is_some() {
             self.show_duplicate_compare_workspace(ui, tab);
@@ -311,18 +330,27 @@ impl ExifStudioApp {
                     if let Some(report) = &tab.vision_report
                         && !report.groups.is_empty()
                         && ui
-                            .add(
+                            .add_enabled(
+                                visible_count > 0,
                                 Button::new(
                                     RichText::new(i18n::tr("清理全部非优选", "Clean Non-Best"))
                                         .size(12.0)
-                                        .color(p.on_accent),
+                                        .color(if visible_count > 0 {
+                                            p.on_accent
+                                        } else {
+                                            p.muted
+                                        }),
                                 )
-                                .fill(p.amber)
+                                .fill(if visible_count > 0 {
+                                    p.amber
+                                } else {
+                                    p.surface_soft
+                                })
                                 .stroke(Stroke::NONE),
                             )
                             .hover_tip(i18n::tr(
-                                "将每组中非优选照片安全移入隔离文件夹（不会永久删除）",
-                                "Move all non-best photos across groups into the quarantine folder (non-destructive)",
+                                "将每组中非优选照片安全移入隔离文件夹（不会永久删除，手动星标自动保护）",
+                                "Move non-best photos across visible groups into quarantine (starred items are protected)",
                             ))
                             .clicked()
                     {
@@ -409,7 +437,7 @@ impl ExifStudioApp {
                     }
                     if widgets::segment_chip(
                         ui,
-                        i18n::tr("双列", "2-Col"),
+                        i18n::tr("瀑布流", "Waterfall"),
                         layout == DuplicatesLayout::Waterfall,
                     )
                     .clicked()
@@ -783,7 +811,7 @@ impl ExifStudioApp {
         let btt_vis =
             ui.ctx()
                 .animate_bool_with_time(Id::unique(("dup-btt-vis", tab.id)), show_btt, 0.18);
-        if btt_vis > 0.01 {
+        if btt_vis > 0.01 && !self.modal_open() {
             let slide_y = (1.0 - btt_vis) * 10.0;
             let base_pos = scroll_out.inner_rect.right_bottom() - Vec2::new(56.0, 52.0 - slide_y);
             egui::Area::new(Id::unique(("dup-back-to-top", tab.id)))
@@ -846,7 +874,9 @@ impl ExifStudioApp {
                 });
         }
 
-        if let Some((text, elapsed)) = &notice {
+        if let Some((text, elapsed)) = &notice
+            && !self.modal_open()
+        {
             let opacity =
                 (elapsed / 0.12).clamp(0.0, 1.0) * ((2.4 - elapsed) / 0.35).clamp(0.0, 1.0);
             let rect = ui.max_rect();
@@ -865,7 +895,7 @@ impl ExifStudioApp {
         if sensitivity != self.settings.duplicates_sensitivity {
             self.settings.duplicates_sensitivity = sensitivity;
             self.settings_draft.duplicates_sensitivity = sensitivity;
-            self.settings.save();
+            self.save_settings();
             if let Some(report) = &tab.vision_report {
                 let updated = report.recluster(sensitivity);
                 let count = updated.groups.len();
@@ -889,7 +919,7 @@ impl ExifStudioApp {
         if layout != self.settings.duplicates_layout {
             self.settings.duplicates_layout = layout;
             self.settings_draft.duplicates_layout = layout;
-            self.settings.save();
+            self.save_settings();
             tab.duplicates_page = 0;
             tab.duplicates_start = 0;
             tab.duplicates_loaded = DUPLICATES_WATERFALL_CHUNK;
@@ -902,7 +932,7 @@ impl ExifStudioApp {
         if sort_choice != self.settings.duplicates_sort {
             self.settings.duplicates_sort = sort_choice;
             self.settings_draft.duplicates_sort = sort_choice;
-            self.settings.save();
+            self.save_settings();
             tab.touch_duplicates();
             tab.duplicates_notice = Some((
                 if i18n::is_en() {
@@ -964,31 +994,95 @@ impl ExifStudioApp {
         if quarantine_all && let Some(report) = &tab.vision_report {
             let mut paths = Vec::new();
             let mut total_bytes = 0u64;
+            let mut protected_stars = 0usize;
             for &group_idx in &tab.duplicate_order {
                 if let Some(group) = report.groups.get(group_idx) {
                     for item in group.items.iter().skip(1) {
+                        if self.ratings.manual_state(&item.path) == Some(true) {
+                            protected_stars += 1;
+                            continue;
+                        }
                         paths.push(item.path.clone());
                         total_bytes = total_bytes.saturating_add(item.file_size);
                     }
                 }
             }
-            if !paths.is_empty() {
+            if paths.is_empty() {
+                self.set_toast(
+                    super::ToastKind::Info,
+                    if protected_stars > 0 {
+                        if i18n::is_en() {
+                            format!("All {protected_stars} non-best photo(s) are manually starred and protected")
+                        } else {
+                            format!("全部 {protected_stars} 张非优选照片均为手动星标，已跳过保护")
+                        }
+                    } else {
+                        i18n::tr("没有可移出的非优选照片", "No non-best photos to quarantine")
+                            .to_string()
+                    },
+                );
+            } else {
+                let title = if protected_stars > 0 {
+                    if i18n::is_en() {
+                        format!("Quarantine Non-Best ({protected_stars} starred kept)")
+                    } else {
+                        format!("清理非优选照片（已保护 {protected_stars} 张星标）")
+                    }
+                } else {
+                    i18n::tr("清理全部非优选照片", "Quarantine All Non-Best Photos").to_string()
+                };
                 self.pending_quarantine = Some(QuarantineRequest {
                     tab_id: tab.id,
                     paths,
                     total_bytes,
-                    title: i18n::tr("清理全部非优选照片", "Quarantine All Non-Best Photos")
-                        .to_string(),
+                    title,
                 });
             }
         }
-        if let Some((paths, bytes, title)) = actions.quarantine_group {
-            self.pending_quarantine = Some(QuarantineRequest {
-                tab_id: tab.id,
-                paths,
-                total_bytes: bytes,
-                title,
-            });
+        if let Some((raw_paths, _bytes, title)) = actions.quarantine_group {
+            let mut paths = Vec::new();
+            let mut total_bytes = 0u64;
+            let mut protected_stars = 0usize;
+            for path in raw_paths {
+                if self.ratings.manual_state(&path) == Some(true) {
+                    protected_stars += 1;
+                    continue;
+                }
+                if let Some(entry) = tab.entry_by_path(&path) {
+                    total_bytes = total_bytes.saturating_add(entry.size);
+                }
+                paths.push(path);
+            }
+            if paths.is_empty() {
+                self.set_toast(
+                    super::ToastKind::Info,
+                    if protected_stars > 0 {
+                        if i18n::is_en() {
+                            format!("All {protected_stars} non-best photo(s) in this group are manually starred and protected")
+                        } else {
+                            format!("本组 {protected_stars} 张非优选照片均为手动星标，已跳过保护")
+                        }
+                    } else {
+                        i18n::tr("没有可移出的照片", "No photos to quarantine").to_string()
+                    },
+                );
+            } else {
+                let full_title = if protected_stars > 0 {
+                    if i18n::is_en() {
+                        format!("{title} ({protected_stars} starred kept)")
+                    } else {
+                        format!("{title}（已保护 {protected_stars} 张星标）")
+                    }
+                } else {
+                    title
+                };
+                self.pending_quarantine = Some(QuarantineRequest {
+                    tab_id: tab.id,
+                    paths,
+                    total_bytes,
+                    title: full_title,
+                });
+            }
         }
         if let Some((group_idx, item_idx)) = actions.focus_item {
             tab.duplicate_focused = Some((group_idx, item_idx));
@@ -1269,6 +1363,7 @@ impl ExifStudioApp {
         let base_entry = tab.entry_by_path(&base_item.path).cloned();
         let cand_entry = tab.entry_by_path(&cand_item.path).cloned();
 
+        let mut retry_hd: Option<(u64, PathBuf, u16)> = None;
         let mut pane_rects = Vec::with_capacity(2);
         let group_nav = order_pos
             .filter(|_| group_total > 1)
@@ -1308,6 +1403,7 @@ impl ExifStudioApp {
                 &mut zoom,
                 &mut pan,
                 &mut hd_requests,
+                &mut retry_hd,
                 &mut jump_to,
                 &mut swap_base,
                 &mut step_group,
@@ -1338,6 +1434,7 @@ impl ExifStudioApp {
                 &mut zoom,
                 &mut pan,
                 &mut hd_requests,
+                &mut retry_hd,
                 &mut jump_to,
                 &mut swap_base,
                 &mut step_group,
@@ -1346,6 +1443,11 @@ impl ExifStudioApp {
         });
         cmp.zoom = zoom;
         cmp.pan = pan;
+
+        if let Some((key, path, orient)) = retry_hd {
+            self.compare_failed.remove(&key);
+            self.request_compare_hd(key, path, orient);
+        }
 
         // 点击工作区边缘/卡片外空白处直接返回查重列表（不误触顶部栏、对比卡或底部胶片条）
         if !go_back
@@ -1464,7 +1566,7 @@ impl ExifStudioApp {
 }
 
 fn compare_image_height(middle_available_height: f32) -> f32 {
-    const PANE_CHROME: f32 = 178.0;
+    const PANE_CHROME: f32 = 208.0;
     (middle_available_height - PANE_CHROME).clamp(110.0, 620.0)
 }
 
@@ -1517,6 +1619,7 @@ fn hd_compare_pane(
     zoom: &mut f32,
     pan: &mut Vec2,
     hd_requests: &mut Vec<(u64, PathBuf, u16)>,
+    retry_hd: &mut Option<(u64, PathBuf, u16)>,
     jump_to: &mut Option<PathBuf>,
     swap_base: &mut bool,
     step_group: &mut isize,
@@ -1576,19 +1679,20 @@ fn hd_compare_pane(
         }
 
         let mut is_hd_ready = false;
+        let mut is_hd_failed = false;
+        let mut hd_retry_info: Option<(u64, PathBuf, u16)> = None;
         let mut fallback_tex: Option<&egui::TextureHandle> = None;
         let mut hd_tex: Option<&egui::TextureHandle> = None;
 
         if let Some(entry) = spec.entry {
             let hd_key = entry_key(entry, spec.compare_variant);
+            let orient = entry.image.as_ref().map(|i| i.orientation).unwrap_or(1);
             hd_tex = hd_textures.get(&hd_key);
             is_hd_ready = hd_tex.is_some();
-            if !is_hd_ready
-                && can_thumbnail(entry)
-                && !hd_pending.contains(&hd_key)
-                && !hd_failed.contains(&hd_key)
-            {
-                let orient = entry.image.as_ref().map(|i| i.orientation).unwrap_or(1);
+            is_hd_failed = !is_hd_ready && hd_failed.contains(&hd_key);
+            if is_hd_failed {
+                hd_retry_info = Some((hd_key, entry.path.clone(), orient));
+            } else if !is_hd_ready && can_thumbnail(entry) && !hd_pending.contains(&hd_key) {
                 hd_requests.push((hd_key, entry.path.clone(), orient));
             }
             if !is_hd_ready {
@@ -1603,16 +1707,24 @@ fn hd_compare_pane(
             let display_size = ts * (fit_scale * *zoom);
             let max_pan_x = ((display_size.x - rect.width()) * 0.5).max(0.0);
             let max_pan_y = ((display_size.y - rect.height()) * 0.5).max(0.0);
-            let clamped_pan = Vec2::new(
+            *pan = Vec2::new(
                 pan.x.clamp(-max_pan_x, max_pan_x),
                 pan.y.clamp(-max_pan_y, max_pan_y),
             );
-            let fitted = Rect::from_center_size(rect.center() + clamped_pan, display_size);
+            let fitted = Rect::from_center_size(rect.center() + *pan, display_size);
             ui.painter().with_clip_rect(rect).image(
                 tex.id(),
                 fitted,
                 Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
+            );
+        } else if is_hd_failed {
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                i18n::tr("高清预览加载失败", "HD preview failed"),
+                FontId::proportional(12.0),
+                p.red,
             );
         } else {
             ui.painter().text(
@@ -1624,13 +1736,22 @@ fn hd_compare_pane(
             );
         }
 
-        // 右上角高清状态小标签（区分高清就绪 vs 缩略图加载过渡）
-        let badge_text = if is_hd_ready {
-            format!("HD {}px", spec.compare_max_px)
+        // 右上角高清状态小标签（区分高清就绪 / 失败可重试 / 缩略图加载过渡）
+        let (badge_text, badge_w, badge_color) = if is_hd_ready {
+            (format!("HD {}px", spec.compare_max_px), 74.0, p.green)
+        } else if is_hd_failed {
+            (
+                i18n::tr("高清加载失败", "HD failed").to_string(),
+                84.0,
+                p.red,
+            )
         } else {
-            i18n::tr("高清解码中…", "Decoding HD…").to_string()
+            (
+                i18n::tr("高清解码中…", "Decoding HD…").to_string(),
+                82.0,
+                p.amber,
+            )
         };
-        let badge_w = if is_hd_ready { 74.0 } else { 82.0 };
         let badge = Rect::from_min_size(
             rect.right_top() + Vec2::new(-badge_w - 8.0, 8.0),
             Vec2::new(badge_w, 18.0),
@@ -1642,8 +1763,21 @@ fn hd_compare_pane(
             Align2::CENTER_CENTER,
             badge_text,
             FontId::monospace(9.5),
-            if is_hd_ready { p.green } else { p.amber },
+            badge_color,
         );
+        if is_hd_failed && let Some(info) = hd_retry_info {
+            let retry_rect = Rect::from_min_size(
+                badge.left_bottom() + Vec2::new(badge_w - 52.0, 4.0),
+                Vec2::new(52.0, 22.0),
+            );
+            let btn_resp = ui.put(
+                retry_rect,
+                widgets::button_secondary_widget(ui, i18n::tr("重试", "Retry")),
+            );
+            if btn_resp.clicked() {
+                *retry_hd = Some(info);
+            }
+        }
 
         ui.add_space(7.0);
 
@@ -1663,7 +1797,7 @@ fn hd_compare_pane(
         let size_win = spec.item.file_size > spec.peer.file_size;
         let score_win = spec.item.preference_score > spec.peer.preference_score + 0.005;
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
             widgets::pill(
                 ui,
@@ -1693,7 +1827,10 @@ fn hd_compare_pane(
                 },
                 if score_win { spec.accent } else { p.muted },
             );
-            if let Some(nav) = spec.footer_nav {
+        });
+        if let Some(nav) = spec.footer_nav {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
                     match nav {
@@ -1757,8 +1894,8 @@ fn hd_compare_pane(
                         }
                     }
                 });
-            }
-        });
+            });
+        }
         if let Some(entry) = spec.entry {
             let mut meta = Vec::new();
             if let Some(cam) = entry.camera_label() {
@@ -1974,7 +2111,17 @@ fn estimate_group_card_height(group: &DuplicateGroup, col_w: f32, tile_w: f32, t
         .max(1.0) as usize;
     let shown = group.items.len().min(GROUP_PREVIEW_LIMIT);
     let rows = shown.div_ceil(per_row).max(1);
-    let row_h = tile_h + 42.0;
+    let distinct_parents: HashSet<&Path> = group
+        .items
+        .iter()
+        .map(|i| i.path.parent().unwrap_or_else(|| Path::new("")))
+        .collect();
+    let row_h = tile_h
+        + if distinct_parents.len() > 1 {
+            56.0
+        } else {
+            42.0
+        };
     let tiles_h = rows as f32 * row_h + rows.saturating_sub(1) as f32 * GRID_SPACING;
     let reason_h = if group.preferred_reason.is_empty() {
         0.0
@@ -2126,6 +2273,22 @@ fn duplicate_group_card(
 
         ui.add_space(8.0);
 
+        let distinct_parents: HashSet<&Path> = group
+            .items
+            .iter()
+            .map(|i| i.path.parent().unwrap_or_else(|| Path::new("")))
+            .collect();
+        let mut seen_names: HashSet<String> = HashSet::new();
+        let has_name_collision = group.items.iter().any(|i| {
+            let n = i
+                .path
+                .file_name()
+                .map(|x| x.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            !seen_names.insert(n)
+        });
+        let show_subfolder = distinct_parents.len() > 1 || has_name_collision;
+
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(GRID_SPACING, GRID_SPACING);
             for (rank, item) in group.items.iter().take(GROUP_PREVIEW_LIMIT).enumerate() {
@@ -2149,6 +2312,7 @@ fn duplicate_group_card(
                     is_best,
                     is_focused,
                     favorite,
+                    show_subfolder,
                     tile_width,
                     tile_height,
                 );
@@ -2240,11 +2404,13 @@ fn duplicate_item_tile(
     is_best: bool,
     is_focused: bool,
     favorite: bool,
+    show_subfolder: bool,
     width: f32,
     image_height: f32,
 ) -> (egui::Response, bool) {
     let p = widgets::palette(ui);
-    let total_height = image_height + 42.0;
+    let extra_dir_h = if show_subfolder { 14.0 } else { 0.0 };
+    let total_height = image_height + 42.0 + extra_dir_h;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, total_height), Sense::click());
     let mut star_clicked = false;
 
@@ -2377,9 +2543,15 @@ fn duplicate_item_tile(
             p.text,
         );
 
+        let rel_dir_text = relative_parent_label(&entry.path, root_folder);
+        let metrics_bottom = if show_subfolder {
+            rect.bottom() - 16.0
+        } else {
+            rect.bottom() - 2.0
+        };
         let metrics_clip = Rect::from_min_max(
             egui::pos2(rect.left() + 6.0, image_rect.bottom() + 20.0),
-            egui::pos2(rect.right() - 6.0, rect.bottom() - 2.0),
+            egui::pos2(rect.right() - 6.0, metrics_bottom),
         );
         let size_compact = if width < 160.0 {
             format_bytes(item.file_size).replace(' ', "")
@@ -2418,6 +2590,30 @@ fn duplicate_item_tile(
             metrics_galley,
             p.coffee,
         );
+        if show_subfolder {
+            let dir_clip = Rect::from_min_max(
+                egui::pos2(rect.left() + 6.0, metrics_bottom),
+                egui::pos2(rect.right() - 6.0, rect.bottom() - 2.0),
+            );
+            let mut dir_job = egui::text::LayoutJob::simple_singleline(
+                rel_dir_text,
+                FontId::proportional(9.0),
+                p.muted,
+            );
+            dir_job.wrap.max_width = dir_clip.width().max(12.0);
+            dir_job.wrap.max_rows = 1;
+            dir_job.wrap.break_anywhere = true;
+            dir_job.wrap.overflow_character = Some('…');
+            let dir_galley = ui.ctx().fonts_mut(|f| f.layout_job(dir_job));
+            ui.painter().with_clip_rect(dir_clip).galley(
+                egui::pos2(
+                    dir_clip.left(),
+                    dir_clip.center().y - dir_galley.size().y * 0.5,
+                ),
+                dir_galley,
+                p.muted,
+            );
+        }
 
         ui.painter().rect_stroke(
             rect,
@@ -2606,6 +2802,7 @@ mod tests {
                             let mut zoom = 1.0;
                             let mut pan = Vec2::ZERO;
                             let mut hd_req = Vec::new();
+                            let mut retry_hd = None;
                             let mut jump_to = None;
                             let mut swap_base = false;
                             let mut step_g = 0;
@@ -2635,6 +2832,7 @@ mod tests {
                                     &mut zoom,
                                     &mut pan,
                                     &mut hd_req,
+                                    &mut retry_hd,
                                     &mut jump_to,
                                     &mut swap_base,
                                     &mut step_g,
@@ -2664,6 +2862,7 @@ mod tests {
                                     &mut zoom,
                                     &mut pan,
                                     &mut hd_req,
+                                    &mut retry_hd,
                                     &mut jump_to,
                                     &mut swap_base,
                                     &mut step_g,
